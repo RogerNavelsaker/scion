@@ -14,3 +14,18 @@ A knowledge base (`mem`, `mulch`) stores durable knowledge. What vanishes when a
 - **Phase-aware state machine:** `working | running_external | waiting_user | blocked` with `lease_until` and `expected_until` (ISO 8601 with offset) so long-running jobs are not falsely marked abandoned.
 - **Evidence-backed `Done` items:** every completed step requires an evidence reference (`file:line`, `commit`, or `cmd` output); takeover re-verifies the last `Done` item before continuing.
 - **7-section handoff view:** `Goal`, `Now`, `Done`, `Next`, `Gotchas`, `Resume`, plus frontmatter metadata (`task`, `status`, `phase`, `owner`, `updated`, `lease_until`, `expected_until`, `project`).
+
+## Commands
+
+Run `scion init` once in a repository. It creates `.scion/handoffs.jsonl` and ignores the disposable `.scion/index.db*` files.
+
+```sh
+scion new build-api --goal 'Implement the API' --owner codex
+scion update build-api --now 'Adding handlers' --done 'Added route' --evidence 'cmd:cargo test' --next 'Review changes' --resume 'cargo test'
+scion list --phase working
+scion show build-api
+scion resume build-api --owner reviewer
+scion done build-api --evidence 'commit:abc123'
+```
+
+Add `--json` to any command for the standard response envelope. Each mutation appends a complete handoff snapshot to `.scion/handoffs.jsonl`; list queries rebuild the disposable Turso index from that log.
