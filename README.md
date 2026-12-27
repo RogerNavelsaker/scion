@@ -1,0 +1,16 @@
+# scion
+
+Git-native live-state handoff and session continuation CLI + JSONL store, modeled on [`jayminwest/os-eco`](https://github.com/jayminwest/os-eco) (`seeds`, `mulch`, `canopy`).
+
+## Why `scion`?
+
+A knowledge base (`mem`, `mulch`) stores durable knowledge. What vanishes when an AI coding agent hits quota, crashes, or hands off mid-task is **live task state**: what is in flight, which approaches were ruled out, evidence-backed `Done` items, and the exact `Resume` command.
+
+`scion` externalizes live handoff state into a structured JSONL store (`.scion/`) so any agent (Claude Code, Codex, Pi, Antigravity, Orca workers) can safely resume another's work.
+
+## Core Design
+
+- **Append-only JSONL store** (`.scion/handoffs.jsonl`) for state transitions, queries, and conflict-safe git history.
+- **Phase-aware state machine:** `working | running_external | waiting_user | blocked` with `lease_until` and `expected_until` (ISO 8601 with offset) so long-running jobs are not falsely marked abandoned.
+- **Evidence-backed `Done` items:** every completed step requires an evidence reference (`file:line`, `commit`, or `cmd` output); takeover re-verifies the last `Done` item before continuing.
+- **7-section handoff view:** `Goal`, `Now`, `Done`, `Next`, `Gotchas`, `Resume`, plus frontmatter metadata (`task`, `status`, `phase`, `owner`, `updated`, `lease_until`, `expected_until`, `project`).

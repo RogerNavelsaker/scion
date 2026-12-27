@@ -1,0 +1,12 @@
+{
+  "name": "scion",
+  "version": "0.1.0",
+  "description": "Git-native live-state handoff and session continuation CLI + JSONL store",
+  "type": "module",
+  "bin": {
+    "scion": "./src/cli.ts"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}
