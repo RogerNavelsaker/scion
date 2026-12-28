@@ -4,7 +4,8 @@ use clap::{Parser, Subcommand};
 use rhizome::{
     index, jsonl,
     lock::{FileLock, LockMode},
-    output::Envelope,
+    output::{Envelope, ExitCode, OutputMode},
+    ui::{self, Style},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -27,8 +28,12 @@ const EXTERNAL_HOURS: i64 = 24;
     about = "Git-native live-state handoff and session continuation CLI"
 )]
 struct Cli {
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "robot")]
     json: bool,
+    #[arg(long, global = true)]
+    robot: bool,
+    #[arg(long, global = true, value_name = "FORMAT")]
+    format: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -178,10 +183,19 @@ fn ensure_layout() -> Result<()> {
     }
     Ok(())
 }
-fn records() -> Result<Vec<Handoff>> {
+fn records_locked(lock_held: bool) -> Result<Vec<Handoff>> {
     if !Path::new(LOG).exists() {
         return Ok(Vec::new());
     }
+    let _guard = if !lock_held {
+        Some(FileLock::acquire(
+            format!("{ROOT}/.lock"),
+            LockMode::Shared,
+            StdDuration::from_secs(5),
+        )?)
+    } else {
+        None
+    };
     let mut r = jsonl::open_jsonl(LOG)?;
     let mut out = Vec::new();
     while let Some(h) = r.read_next::<Handoff>()? {
@@ -190,8 +204,11 @@ fn records() -> Result<Vec<Handoff>> {
     Ok(out)
 }
 fn latest_all() -> Result<Vec<Handoff>> {
+    latest_all_locked(false)
+}
+fn latest_all_locked(lock_held: bool) -> Result<Vec<Handoff>> {
     let mut latest = std::collections::BTreeMap::new();
-    for h in records()? {
+    for h in records_locked(lock_held)? {
         latest.insert(h.task.clone(), h);
     }
     Ok(latest.into_values().collect())
@@ -225,7 +242,7 @@ async fn rebuild() -> Result<Database> {
         LockMode::Exclusive,
         StdDuration::from_secs(5),
     )?;
-    let entries = latest_all()?
+    let entries = latest_all_locked(true)?
         .into_iter()
         .map(|h| {
             Ok(index::SourceRecord {
@@ -464,27 +481,44 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
 }
 async fn run() -> Result<()> {
     let cli = Cli::parse();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = OutputMode::for_stdout(&args).map_err(|e| anyhow!(e))?;
+    let _selected_by_clap = (cli.json, cli.robot, cli.format.as_deref());
     let result = execute(cli.command).await;
     match result {
         Ok(value) => {
-            if cli.json {
-                println!("{}", Envelope::success(value).to_json()?)
-            } else if let Some(view) = value.get("view") {
-                println!("{}", view.as_str().unwrap_or_default())
-            } else {
-                println!("{}", serde_json::to_string_pretty(&value)?)
+            match mode {
+                OutputMode::Json => println!("{}", Envelope::success(value).to_json()?),
+                OutputMode::Robot | OutputMode::Toon => {
+                    println!("{}", serde_json::to_string(&value)?)
+                }
+                OutputMode::Human => {
+                    if let Some(view) = value.get("view") {
+                        println!("{}", view.as_str().unwrap_or_default());
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&value)?);
+                    }
+                }
             }
             Ok(())
         }
         Err(e) => {
-            if cli.json {
+            if mode == OutputMode::Json {
                 println!(
                     "{}",
                     Envelope::<serde_json::Value>::failure("error", format!("{e:#}")).to_json()?
                 );
-                std::process::exit(1)
+            } else {
+                eprintln!(
+                    "{}",
+                    ui::diagnostic(
+                        ui::DiagnosticLevel::Error,
+                        &format!("{e:#}"),
+                        Style::for_stdout()
+                    )
+                );
             }
-            Err(e)
+            std::process::exit(ExitCode::General as i32)
         }
     }
 }
