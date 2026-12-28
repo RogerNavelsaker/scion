@@ -17,8 +17,9 @@ use std::{
 use turso::Database;
 
 const ROOT: &str = ".scion";
-const LOG: &str = ".scion/handoffs.jsonl";
-const DB: &str = ".scion/index.db";
+const LOG: &str = "handoffs.jsonl";
+const DB: &str = "index.db";
+const INDEX_SCHEMA_VERSION: u32 = 1;
 const LEASE_MINUTES: i64 = 30;
 const EXTERNAL_HOURS: i64 = 24;
 
@@ -183,27 +184,38 @@ fn status_name(status: &Status) -> &'static str {
         Status::Superseded => "superseded",
     }
 }
+fn store_dir() -> Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    let root = rhizome::find_store_root(&cwd, ROOT).unwrap_or(cwd);
+    Ok(root.join(ROOT))
+}
+fn store_path(name: &str) -> Result<PathBuf> {
+    Ok(store_dir()?.join(name))
+}
 fn ensure_layout() -> Result<()> {
-    fs::create_dir_all(ROOT)?;
-    if !Path::new(LOG).exists() {
-        OpenOptions::new().create_new(true).write(true).open(LOG)?;
+    let dir = store_dir()?;
+    fs::create_dir_all(&dir)?;
+    let log = dir.join(LOG);
+    if !log.exists() {
+        OpenOptions::new().create_new(true).write(true).open(log)?;
     }
     Ok(())
 }
 fn records_locked(lock_held: bool) -> Result<Vec<Handoff>> {
-    if !Path::new(LOG).exists() {
+    let log = store_path(LOG)?;
+    if !log.exists() {
         return Ok(Vec::new());
     }
     let _guard = if !lock_held {
         Some(FileLock::acquire(
-            format!("{ROOT}/.lock"),
+            store_path(".lock")?,
             LockMode::Shared,
             StdDuration::from_secs(5),
         )?)
     } else {
         None
     };
-    let mut r = jsonl::open_jsonl(LOG)?;
+    let mut r = jsonl::open_jsonl(log)?;
     let mut out = Vec::new();
     while let Some(h) = r.read_next::<Handoff>()? {
         out.push(h);
@@ -232,11 +244,11 @@ fn append(h: &Handoff) -> Result<()> {
     }
     ensure_layout()?;
     let _guard = FileLock::acquire(
-        format!("{ROOT}/.lock"),
+        store_path(".lock")?,
         LockMode::Exclusive,
         StdDuration::from_secs(5),
     )?;
-    let mut f = OpenOptions::new().append(true).open(LOG)?;
+    let mut f = OpenOptions::new().append(true).open(store_path(LOG)?)?;
     serde_json::to_writer(&mut f, h)?;
     f.write_all(b"\n")?;
     f.sync_all()?;
@@ -247,7 +259,7 @@ fn append_locked(h: &Handoff) -> Result<()> {
         bail!("every Done item requires non-empty evidence");
     }
     ensure_layout()?;
-    let mut f = OpenOptions::new().append(true).open(LOG)?;
+    let mut f = OpenOptions::new().append(true).open(store_path(LOG)?)?;
     serde_json::to_writer(&mut f, h)?;
     f.write_all(b"\n")?;
     f.sync_all()?;
@@ -256,7 +268,7 @@ fn append_locked(h: &Handoff) -> Result<()> {
 async fn rebuild() -> Result<Database> {
     ensure_layout()?;
     let _guard = FileLock::acquire(
-        format!("{ROOT}/.lock"),
+        store_path(".lock")?,
         LockMode::Exclusive,
         StdDuration::from_secs(5),
     )?;
@@ -269,10 +281,22 @@ async fn rebuild() -> Result<Database> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let temp = PathBuf::from(format!("{ROOT}/.index-source.jsonl"));
-    jsonl::atomic_write_jsonl(&temp, &entries)?;
-    let db = index::rebuild(DB, &[index::Source { path: temp.clone() }]).await?;
-    let _ = fs::remove_file(temp);
+    let temp = store_path(".index-source.jsonl")?;
+    let mut serialized = Vec::new();
+    for entry in &entries {
+        serde_json::to_writer(&mut serialized, entry)?;
+        serialized.push(b'\n');
+    }
+    if fs::read(&temp).ok().as_deref() != Some(serialized.as_slice()) {
+        jsonl::atomic_write_jsonl(&temp, &entries)?;
+    }
+    let db = index::rebuild_if_changed_with_schema_version(
+        store_path(DB)?,
+        &[index::Source { path: temp }],
+        INDEX_SCHEMA_VERSION,
+    )
+    .await?
+    .0;
     Ok(db)
 }
 fn expired(raw: &str) -> bool {
@@ -368,14 +392,26 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
     match command {
         Command::Init => {
             ensure_layout()?;
-            let gi = Path::new(".gitignore");
-            let current = fs::read_to_string(gi).unwrap_or_default();
-            if !current.lines().any(|l| l.trim() == ".scion/index.db*") {
-                let mut s = current;
-                if !s.is_empty() && !s.ends_with('\n') {
-                    s.push('\n')
+            let gi = store_dir()?
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join(".gitignore");
+            let current = fs::read_to_string(&gi).unwrap_or_default();
+            let mut s = current.clone();
+            for entry in [
+                ".scion/index.db*",
+                ".scion/.index-source.jsonl",
+                ".scion/.lock",
+            ] {
+                if !s.lines().any(|line| line.trim() == entry) {
+                    if !s.is_empty() && !s.ends_with('\n') {
+                        s.push('\n');
+                    }
+                    s.push_str(entry);
+                    s.push('\n');
                 }
-                s.push_str(".scion/index.db*\n");
+            }
+            if s != current {
                 fs::write(gi, s)?;
             }
             Ok(serde_json::json!({"initialized":true,"path":ROOT}))
@@ -470,7 +506,7 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
         }
         Command::Resume { task, owner } => {
             let _guard = FileLock::acquire(
-                format!("{ROOT}/.lock"),
+                store_path(".lock")?,
                 LockMode::Exclusive,
                 StdDuration::from_secs(5),
             )?;
