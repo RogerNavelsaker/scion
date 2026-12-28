@@ -82,6 +82,13 @@ enum Command {
         #[arg(long)]
         owner: String,
     },
+    Check {
+        #[arg(long, conflicts_with = "stop_guard")]
+        stale_check: bool,
+        #[arg(long, conflicts_with = "stale_check")]
+        stop_guard: bool,
+        task: Option<String>,
+    },
     Done {
         task: String,
         #[arg(long)]
@@ -229,6 +236,17 @@ fn append(h: &Handoff) -> Result<()> {
         LockMode::Exclusive,
         StdDuration::from_secs(5),
     )?;
+    let mut f = OpenOptions::new().append(true).open(LOG)?;
+    serde_json::to_writer(&mut f, h)?;
+    f.write_all(b"\n")?;
+    f.sync_all()?;
+    Ok(())
+}
+fn append_locked(h: &Handoff) -> Result<()> {
+    if h.done.iter().any(|d| d.evidence.trim().is_empty()) {
+        bail!("every Done item requires non-empty evidence");
+    }
+    ensure_layout()?;
     let mut f = OpenOptions::new().append(true).open(LOG)?;
     serde_json::to_writer(&mut f, h)?;
     f.write_all(b"\n")?;
@@ -451,17 +469,72 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             Ok(serde_json::to_value(h)?)
         }
         Command::Resume { task, owner } => {
-            let mut h = find(&task)?;
+            let _guard = FileLock::acquire(
+                format!("{ROOT}/.lock"),
+                LockMode::Exclusive,
+                StdDuration::from_secs(5),
+            )?;
+            let mut h = latest_all_locked(true)?
+                .into_iter()
+                .find(|h| h.task == task)
+                .ok_or_else(|| anyhow!("task not found: {task}"))?;
+            let read_record = serde_json::to_value(&h)?;
             h.owner = owner;
             h.phase = Phase::Working;
             renew(&mut h);
-            append(&h)?;
+            append_locked(&h)?;
             let evidence = h
                 .done
                 .last()
                 .map(|d| d.evidence.clone())
                 .unwrap_or_else(|| "(no Done evidence yet)".into());
-            Ok(serde_json::json!({"handoff":h,"last_done_evidence":evidence,"resume":h.resume}))
+            Ok(
+                serde_json::json!({"handoff":h,"last_done_evidence":evidence,"resume":h.resume,"takeover_steps":["read whole record","acquired exclusive flock","updated owner and renewed updated/lease_until","re-verify last Done evidence before Next"],"record_before_takeover":read_record}),
+            )
+        }
+        Command::Check {
+            stale_check,
+            stop_guard,
+            task,
+        } => {
+            if !stale_check && !stop_guard {
+                bail!("choose --stale-check or --stop-guard");
+            }
+            let handoffs = latest_all()?;
+            let selected: Vec<_> = handoffs
+                .into_iter()
+                .filter(|h| task.as_deref().is_none_or(|t| t == h.task))
+                .collect();
+            if let Some(task) = task.as_deref()
+                && !selected.iter().any(|h| h.task == task)
+            {
+                bail!("task not found: {task}");
+            }
+            if stale_check {
+                let results: Vec<_> = selected.iter().map(|h| serde_json::json!({
+                    "task": h.task,
+                    "stale_suspected": stale(h),
+                    "phase": phase_name(&h.phase),
+                    "deadline": if h.phase == Phase::RunningExternal { &h.expected_until } else { &h.lease_until }
+                })).collect();
+                Ok(
+                    serde_json::json!({"check":"stale-check","items":results,"takeover":"never automatic"}),
+                )
+            } else {
+                let results: Vec<_> = selected.iter().map(|h| {
+                    let mut reasons = Vec::new();
+                    if h.status == Status::Active && h.now.trim().is_empty() { reasons.push("Now is empty"); }
+                    if h.status == Status::Active && h.next.is_empty() { reasons.push("Next has no runnable item"); }
+                    if h.status == Status::Active && h.resume.trim().is_empty() { reasons.push("Resume has no literal first command"); }
+                    if h.done.iter().any(|d| d.evidence.trim().is_empty()) { reasons.push("Done item lacks evidence"); }
+                    serde_json::json!({"task":h.task,"allowed":reasons.is_empty(),"reasons":reasons})
+                }).collect();
+                let allowed = results.iter().all(|r| r["allowed"] == true);
+                if !allowed {
+                    bail!("stop-guard blocked: {}", serde_json::to_string(&results)?);
+                }
+                Ok(serde_json::json!({"check":"stop-guard","allowed":true,"items":results}))
+            }
         }
         Command::Done { task, evidence } => {
             if evidence.trim().is_empty() {
