@@ -562,9 +562,8 @@ async fn run() -> Result<()> {
         Ok(value) => {
             match mode {
                 OutputMode::Json => println!("{}", Envelope::success(value).to_json()?),
-                OutputMode::Robot | OutputMode::Toon => {
-                    println!("{}", serde_json::to_string(&value)?)
-                }
+                OutputMode::Robot => println!("{}", serde_json::to_string(&value)?),
+                OutputMode::Toon => println!("{}", Envelope::success(value).serialize(mode)?),
                 OutputMode::Human => {
                     if let Some(view) = value.get("view") {
                         println!("{}", view.as_str().unwrap_or_default());
@@ -653,5 +652,17 @@ mod tests {
         assert!(!stale(&h));
         h.phase = Phase::RunningExternal;
         assert!(stale(&h));
+    }
+
+    #[test]
+    fn toon_format_serializes_cli_envelope_as_toon() {
+        let mode = OutputMode::for_stdout(["--format", "toon"]).unwrap();
+        let output = Envelope::success(serde_json::json!({"status": "ok"}))
+            .serialize(mode)
+            .unwrap();
+        assert!(output.contains("ok: true"));
+        assert!(output.contains("data:"));
+        assert!(output.contains("status: \"ok\""));
+        assert!(!output.starts_with('{'));
     }
 }
