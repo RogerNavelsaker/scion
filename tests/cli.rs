@@ -63,6 +63,32 @@ fn lifecycle_init_new_list_show_update_resume_done() {
             .unwrap()
             .contains("# Goal\nship it")
     );
+    let view = shown["data"]["view"].as_str().unwrap();
+    for section in [
+        "# Goal",
+        "# Now",
+        "# Done",
+        "# Next",
+        "# Gotchas",
+        "# Resume",
+    ] {
+        assert!(view.contains(section), "missing section {section}");
+    }
+    for field in [
+        "task:",
+        "status:",
+        "phase:",
+        "owner:",
+        "updated:",
+        "lease_until:",
+        "expected_until:",
+        "project:",
+    ] {
+        assert!(
+            view.starts_with("---\n") && view.contains(field),
+            "missing frontmatter {field}"
+        );
+    }
 
     let reject = run(&dir, &["--json", "update", "task-a", "--done", "checked"]);
     assert!(!reject.status.success());
@@ -99,6 +125,19 @@ fn lifecycle_init_new_list_show_update_resume_done() {
     ));
     assert_eq!(resumed["data"]["last_done_evidence"], "cmd:cargo test");
     assert_eq!(resumed["data"]["resume"], "cargo test");
+    assert_eq!(
+        resumed["data"]["takeover_steps"].as_array().unwrap().len(),
+        4
+    );
+    assert_eq!(
+        resumed["data"]["record_before_takeover"]["owner"],
+        "agent-a"
+    );
+    assert_eq!(resumed["data"]["handoff"]["owner"], "agent-b");
+    assert_eq!(
+        data(run(&dir, &["--json", "check", "--stop-guard", "task-a"]))["data"]["allowed"],
+        true
+    );
     let finished = data(run(
         &dir,
         &["--json", "done", "task-a", "--evidence", "commit:abc"],
@@ -118,5 +157,54 @@ fn list_reports_stale_suspected_from_expired_external_deadline() {
         &["--json", "list", "--stale", "--phase", "running_external"],
     ));
     assert_eq!(listed["data"][0]["stale_suspected"], true);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stale_check_uses_phase_deadline_and_does_not_expire_waiting_or_blocked() {
+    let dir = project("phase-stale");
+    fs::create_dir_all(dir.join(".scion")).unwrap();
+    let records = [
+        ("working-old", "working", "2020-01-01T00:00:00+00:00", "2020-01-01T00:00:00+00:00"),
+        ("external-future", "running_external", "2020-01-01T00:00:00+00:00", "2099-01-01T00:00:00+00:00"),
+        ("waiting-old", "waiting_user", "2020-01-01T00:00:00+00:00", "2020-01-01T00:00:00+00:00"),
+        ("blocked-old", "blocked", "2020-01-01T00:00:00+00:00", "2020-01-01T00:00:00+00:00"),
+    ].into_iter().map(|(task, phase, lease, expected)| format!(
+        r#"{{"task":"{task}","status":"active","phase":"{phase}","owner":"a","updated":"2020-01-01T00:00:00+00:00","lease_until":"{lease}","expected_until":"{expected}","project":"p","goal":"g","now":"n","done":[],"next":["cmd"],"gotchas":[],"resume":"cmd"}}"#
+    )).collect::<Vec<_>>().join("\n");
+    fs::write(dir.join(".scion/handoffs.jsonl"), records).unwrap();
+    let checked = data(run(&dir, &["--json", "check", "--stale-check"]));
+    let items = checked["data"]["items"].as_array().unwrap();
+    let stale = |task: &str| {
+        items.iter().find(|x| x["task"] == task).unwrap()["stale_suspected"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(stale("working-old"));
+    assert!(!stale("external-future"));
+    assert!(!stale("waiting-old"));
+    assert!(!stale("blocked-old"));
+    assert_eq!(checked["data"]["takeover"], "never automatic");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stop_guard_blocks_incomplete_handoff_and_done_requires_evidence() {
+    let dir = project("guard");
+    data(run(&dir, &["--json", "new", "guarded", "--goal", "finish"]));
+    let guard = run(&dir, &["--json", "check", "--stop-guard", "guarded"]);
+    assert!(!guard.status.success());
+    let result: Value = serde_json::from_slice(&guard.stdout).unwrap();
+    assert_eq!(result["ok"], false);
+
+    let missing_evidence = run(&dir, &["--json", "update", "guarded", "--done", "verified"]);
+    assert!(!missing_evidence.status.success());
+    let error: Value = serde_json::from_slice(&missing_evidence.stdout).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--evidence")
+    );
     fs::remove_dir_all(dir).unwrap();
 }
