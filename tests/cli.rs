@@ -208,3 +208,18 @@ fn stop_guard_blocks_incomplete_handoff_and_done_requires_evidence() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn doctor_reports_missing_store_and_completions_generate_shell_script() {
+    let dir = project("doctor-completions");
+    let report = data(run(&dir, &["--json", "doctor"]));
+    assert_eq!(report["data"]["store_root_exists"], false);
+    assert_eq!(report["data"]["lock_writable"], false);
+    assert_eq!(report["data"]["index_fresh"], false);
+
+    let completions = run(&dir, &["completions", "bash"]);
+    assert!(completions.status.success());
+    let script = String::from_utf8(completions.stdout).unwrap();
+    assert!(script.contains("scion"));
+    fs::remove_dir_all(dir).unwrap();
+}

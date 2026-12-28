@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Duration, FixedOffset, Utc};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use rhizome::{completions::CompletionShell, doctor};
 use rhizome::{
     index, jsonl,
     lock::{FileLock, LockMode},
@@ -41,6 +42,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Init,
+    Doctor,
+    Completions {
+        shell: String,
+    },
     New {
         task: String,
         #[arg(long)]
@@ -390,6 +395,38 @@ fn renew(h: &mut Handoff) {
 }
 async fn execute(command: Command) -> Result<serde_json::Value> {
     match command {
+        Command::Doctor => {
+            let root = store_dir()?;
+            let source = root.join(".index-source.jsonl");
+            let report = doctor::doctor(
+                &root,
+                doctor::default_lock_path(&root),
+                root.join(DB),
+                &[index::Source { path: source }],
+                INDEX_SCHEMA_VERSION,
+            )
+            .await?;
+            Ok(serde_json::json!({
+                "store_root_exists": report.store_root_exists,
+                "lock_writable": report.lock_writable,
+                "index_fresh": report.index_fresh,
+                "schema_version": report.schema_version,
+            }))
+        }
+        Command::Completions { shell } => {
+            let shell = match shell.as_str() {
+                "bash" => CompletionShell::Bash,
+                "zsh" => CompletionShell::Zsh,
+                "fish" => CompletionShell::Fish,
+                "nushell" => CompletionShell::Nushell,
+                "powershell" => CompletionShell::PowerShell,
+                _ => bail!("unsupported shell: {shell}"),
+            };
+            let mut command = Cli::command();
+            let mut output = Vec::new();
+            rhizome::completions::generate_completions(&mut command, shell, &mut output);
+            Ok(serde_json::json!({"__completion_script": String::from_utf8(output)?}))
+        }
         Command::Init => {
             ensure_layout()?;
             let gi = store_dir()?
@@ -596,6 +633,13 @@ async fn run() -> Result<()> {
     let result = execute(cli.command).await;
     match result {
         Ok(value) => {
+            if let Some(script) = value
+                .get("__completion_script")
+                .and_then(serde_json::Value::as_str)
+            {
+                print!("{script}");
+                return Ok(());
+            }
             match mode {
                 OutputMode::Json => println!("{}", Envelope::success(value).to_json()?),
                 OutputMode::Robot => println!("{}", serde_json::to_string(&value)?),
