@@ -374,3 +374,46 @@ fn typed_errors_and_human_command_output() {
     assert!(human(&["done", "not found", "--evidence", "cmd:test"]).contains("Completed handoff"));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn takeover_guards_update_and_done_by_owner() {
+    let dir = project("owner-guard");
+    data(run(&dir, &["--json", "init"]));
+    data(run(
+        &dir,
+        &["--json", "new", "t", "--goal", "g", "--owner", "a"],
+    ));
+    data(run(
+        &dir,
+        &["--json", "resume", "t", "--owner", "b", "--force"],
+    ));
+    let env_conflict = Command::new(env!("CARGO_BIN_EXE_scion"))
+        .current_dir(&dir)
+        .env("SCION_OWNER", "a")
+        .args(["--json", "update", "t", "--now", "stale"])
+        .output()
+        .unwrap();
+    assert_eq!(env_conflict.status.code(), Some(4));
+    data(run(
+        &dir,
+        &["--json", "update", "t", "--owner", "b", "--now", "current"],
+    ));
+    for args in [
+        vec!["--json", "update", "t", "--owner", "a", "--now", "stale"],
+        vec![
+            "--json",
+            "done",
+            "t",
+            "--owner",
+            "a",
+            "--evidence",
+            "commit:abc",
+        ],
+    ] {
+        assert_eq!(run(&dir, &args).status.code(), Some(4));
+        let mut forced = args;
+        forced.push("--force");
+        data(run(&dir, &forced));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

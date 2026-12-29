@@ -30,7 +30,7 @@ scion done build-api --evidence 'commit:abc123'
 
 Add `--json` to any command for the standard response envelope. Each mutation appends a complete handoff snapshot to `.scion/handoffs.jsonl`; list queries rebuild the disposable Turso index from that log.
 
-`resume` refuses an unexpired lease unless `--force` is supplied. Use `update --status` with `active`, `done`, `failed`, `cancelled`, or `superseded` to record a status; `--clear-next` and `--clear-gotchas` clear those lists. Use `--expected-until` with an RFC 3339 timestamp to override the external deadline. `history <task>` returns all snapshots in append order. Evidence must use a non-empty `store:`, `commit:`, `url:`, `file:`, or `cmd:` reference.
+`resume` refuses an unexpired lease unless `--force` is supplied. For `update` and `done`, supply `--owner` or set `SCION_OWNER` to reject writes when another owner holds the handoff; `--owner` takes precedence, and `--force` overrides the check. Calls without either identity remain permitted. Use `update --status` with `active`, `done`, `failed`, `cancelled`, or `superseded` to record a status; `--clear-next` and `--clear-gotchas` clear those lists. Use `--expected-until` with an RFC 3339 timestamp to override the external deadline. `history <task>` returns all snapshots in append order. Evidence must use a non-empty `store:`, `commit:`, `url:`, `file:`, or `cmd:` reference.
 
 Output supports `--format human|json|robot|toon`, `--json`, `--robot`, and `--quiet`. `check --open-nudge` lists active handoffs.
 
