@@ -121,7 +121,9 @@ fn lifecycle_init_new_list_show_update_resume_done() {
     assert_eq!(updated["data"]["done"][0]["evidence"], "cmd:cargo test");
     let resumed = data(run(
         &dir,
-        &["--json", "resume", "task-a", "--owner", "agent-b"],
+        &[
+            "--json", "resume", "task-a", "--owner", "agent-b", "--force",
+        ],
     ));
     assert_eq!(resumed["data"]["last_done_evidence"], "cmd:cargo test");
     assert_eq!(resumed["data"]["resume"], "cargo test");
@@ -221,5 +223,75 @@ fn doctor_reports_missing_store_and_completions_generate_shell_script() {
     assert!(completions.status.success());
     let script = String::from_utf8(completions.stdout).unwrap();
     assert!(script.contains("scion"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn concurrent_updates_preserve_all_entries_and_history() {
+    let dir = project("concurrent");
+    data(run(&dir, &["--json", "new", "t", "--goal", "g"]));
+    let mut children = Vec::new();
+    for i in 0..12 {
+        children.push(
+            Command::new(env!("CARGO_BIN_EXE_scion"))
+                .current_dir(&dir)
+                .args(["--json", "update", "t", "--next", &format!("step-{i}")])
+                .spawn()
+                .unwrap(),
+        );
+    }
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    let history = data(run(&dir, &["--json", "history", "t"]));
+    assert_eq!(history["data"].as_array().unwrap().len(), 13);
+    assert_eq!(history["data"][12]["next"].as_array().unwrap().len(), 12);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lease_terminal_status_and_output_flags() {
+    let dir = project("lease");
+    data(run(&dir, &["--json", "new", "t", "--goal", "g"]));
+    let blocked = run(&dir, &["--json", "resume", "t", "--owner", "other"]);
+    assert_eq!(blocked.status.code(), Some(4));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&blocked.stdout).unwrap()["ok"],
+        false
+    );
+    data(run(
+        &dir,
+        &["--json", "resume", "t", "--owner", "other", "--force"],
+    ));
+    let invalid = run(&dir, &["--json", "done", "t", "--evidence", "nonsense"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    data(run(
+        &dir,
+        &[
+            "--json",
+            "update",
+            "t",
+            "--status",
+            "failed",
+            "--expected-until",
+            "2020-01-01T00:00:00Z",
+        ],
+    ));
+    let checked = data(run(&dir, &["--json", "check", "--stale-check", "t"]));
+    assert_eq!(checked["data"]["items"][0]["stale_suspected"], false);
+    let missing = run(&dir, &["show", "missing", "--json"]);
+    assert_eq!(missing.status.code(), Some(3));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&missing.stdout).unwrap()["ok"],
+        false
+    );
+    let bad_args = run(&dir, &["--json", "new"]);
+    assert_eq!(bad_args.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bad_args.stdout).unwrap()["ok"],
+        false
+    );
+    assert!(run(&dir, &["--version"]).status.success());
+    assert!(run(&dir, &["--format", "human", "list"]).status.success());
     fs::remove_dir_all(dir).unwrap();
 }
