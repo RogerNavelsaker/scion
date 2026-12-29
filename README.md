@@ -35,3 +35,9 @@ Add `--json` to any command for the standard response envelope. Each mutation ap
 Output supports `--format human|json|robot|toon`, `--json`, `--robot`, and `--quiet`. `check --open-nudge` lists active handoffs.
 
 `check --stop-guard` blocks incomplete active handoffs on every invocation. Repeated identical block details for the same task selection are suppressed for 60 seconds; the conflict exit status is unchanged, and changed reasons are shown immediately. The local `.scion/.stop-guard.json` cache is disposable and ignored by `scion init`.
+
+Snapshots created by `new`, `update`, and `resume` capture the Git branch, HEAD, and working-tree dirty flag when Git is available. `resume` reports branch and HEAD changes since the previous captured state; absent Git state is reported as unknown. The capture occurs before the new snapshot is appended, so later changes to `.scion/` can themselves make the working tree dirty.
+
+Use `scion pin <task> '<invariant>'` to keep an invariant in `[ACTIVE_CLIPBOARD]`, and `scion unpin <task> <index>` to remove it using the one-based index shown in `show`. Open nudges include the clipboard. Record a command before running it with `scion intent <task> '<command>'`; record its result with `scion outcome <task> <intent-id> --exit <code> [--evidence <ref>]`. Resume displays intents without outcomes. These commands record information and do not execute the command.
+
+`scion verify-evidence <task>` checks evidence from completed items and outcomes. `file:path:line` resolves paths relative to the project root and checks that the line exists, `store:path` resolves paths within `.scion/`, and `commit:<revision>` checks for a Git commit. `cmd:` and `url:` are reported as unverified, and commands are never executed. The result contains per-reference statuses and a `verified` boolean; the command exits nonzero when a reference is missing or invalid. Unverified references make `verified` false without causing a nonzero exit.
