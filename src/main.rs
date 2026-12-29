@@ -6,7 +6,7 @@ use rhizome::{
     index, jsonl,
     lock::{FileLock, LockMode},
     output::{Envelope, ExitCode, OutputArgs, OutputMode},
-    ui::{self, Style},
+    ui::{self, Icon, Style},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -92,6 +92,10 @@ enum Command {
     Update {
         task: String,
         #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
         phase: Option<String>,
         #[arg(long)]
         status: Option<String>,
@@ -132,6 +136,10 @@ enum Command {
     },
     Done {
         task: String,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         evidence: String,
     },
@@ -450,6 +458,20 @@ fn items_done(xs: &[DoneItem]) -> String {
             .join("\n")
     }
 }
+fn guard_owner(h: &Handoff, owner: Option<&str>, force: bool) -> Result<()> {
+    let env_owner = std::env::var("SCION_OWNER").ok();
+    let owner = owner.or(env_owner.as_deref());
+    if !force && owner.is_some_and(|owner| owner != h.owner) {
+        return Err(cli_error(
+            ExitCode::Conflict,
+            format!(
+                "task {} is owned by {}; use --force to override",
+                h.task, h.owner
+            ),
+        ));
+    }
+    Ok(())
+}
 fn renew(h: &mut Handoff) {
     let t = now();
     h.updated = stamp(t);
@@ -643,6 +665,8 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
         Command::Show { task } => Ok(serde_json::json!({"task":task,"view":render(&find(&task)?)})),
         Command::Update {
             task,
+            owner,
+            force,
             phase,
             status,
             expected_until,
@@ -657,6 +681,7 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
         } => {
             let _guard = exclusive_lock()?;
             let mut h = find_locked(&task)?;
+            guard_owner(&h, owner.as_deref(), force)?;
             if let Some(status) = status {
                 h.status = parse_status(&status)?;
             }
@@ -844,13 +869,19 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                 Ok(serde_json::json!({"check":"stop-guard","allowed":true,"items":results}))
             }
         }
-        Command::Done { task, evidence } => {
+        Command::Done {
+            task,
+            evidence,
+            owner,
+            force,
+        } => {
             if evidence.trim().is_empty() {
                 return Err(cli_error(ExitCode::Usage, "--evidence must be non-empty"));
             }
             validate_evidence(&evidence)?;
             let _guard = exclusive_lock()?;
             let mut h = find_locked(&task)?;
+            guard_owner(&h, owner.as_deref(), force)?;
             h.status = Status::Done;
             h.done.push(DoneItem {
                 item: "Task completed".into(),
@@ -876,7 +907,18 @@ fn human_output(command: &str, value: &serde_json::Value) -> String {
                 _ => "Completed handoff",
             };
             let h: Handoff = serde_json::from_value(value.clone()).expect("handoff result");
-            format!("{}\n{}", style.heading(heading), render(&h))
+            format!(
+                "{}\n{}",
+                style.heading(&format!(
+                    "{} {heading}",
+                    style.icon(if command == "done" {
+                        Icon::Done
+                    } else {
+                        Icon::Active
+                    })
+                )),
+                render(&h)
+            )
         }
         "show" => string(value, "view"),
         "resume" => {
