@@ -417,3 +417,158 @@ fn takeover_guards_update_and_done_by_owner() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn git_clipboard_intents_and_evidence() {
+    let dir = project("git-features");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-b", "first"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    fs::write(dir.join("tracked"), "first\nsecond\n").unwrap();
+    git(&["add", "tracked"]);
+    git(&["commit", "-m", "initial"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    data(run(&dir, &["--json", "init"]));
+    let created = data(run(&dir, &["--json", "new", "t", "--goal", "goal"]));
+    assert_eq!(created["data"]["git"]["branch"], "first");
+    assert_eq!(created["data"]["git"]["head"], head);
+    assert_eq!(created["data"]["git"]["dirty"], true);
+    data(run(&dir, &["--json", "pin", "t", "keep invariant"]));
+    let show = data(run(&dir, &["--json", "show", "t"]));
+    assert!(
+        show["data"]["view"]
+            .as_str()
+            .unwrap()
+            .contains("1. keep invariant")
+    );
+    let nudge = data(run(&dir, &["--json", "check", "--open-nudge", "t"]));
+    assert_eq!(
+        nudge["data"]["items"][0]["active_clipboard"][0],
+        "keep invariant"
+    );
+    assert!(!run(&dir, &["unpin", "t", "0"]).status.success());
+    data(run(&dir, &["--json", "unpin", "t", "1"]));
+    let intent = data(run(&dir, &["--json", "intent", "t", "dangerous command"]));
+    assert_eq!(intent["data"]["intent_id"], 1);
+    git(&["checkout", "-b", "second"]);
+    fs::write(dir.join("tracked"), "changed\n").unwrap();
+    git(&["add", "tracked"]);
+    git(&["commit", "-m", "change"]);
+    let resumed = data(run(
+        &dir,
+        &["--json", "resume", "t", "--owner", "other", "--force"],
+    ));
+    assert_eq!(resumed["data"]["git_divergence"]["branch_changed"], true);
+    assert_eq!(resumed["data"]["git_divergence"]["head_changed"], true);
+    assert_eq!(
+        resumed["data"]["pending_intents"][0]["cmd"],
+        "dangerous command"
+    );
+    data(run(
+        &dir,
+        &[
+            "--json",
+            "outcome",
+            "t",
+            "1",
+            "--exit",
+            "0",
+            "--evidence",
+            "file:tracked:1",
+        ],
+    ));
+    assert!(
+        !run(&dir, &["outcome", "t", "1", "--exit", "0"])
+            .status
+            .success()
+    );
+    let updated = data(run(
+        &dir,
+        &[
+            "--json",
+            "update",
+            "t",
+            "--done",
+            "committed",
+            "--evidence",
+            &format!("commit:{head}"),
+        ],
+    ));
+    assert_eq!(updated["data"]["git"]["branch"], "second");
+    assert_eq!(updated["data"]["git"]["head"], git(&["rev-parse", "HEAD"]));
+    assert_eq!(updated["data"]["git"]["dirty"], true);
+    data(run(
+        &dir,
+        &[
+            "--json",
+            "update",
+            "t",
+            "--done",
+            "stored",
+            "--evidence",
+            "store:handoffs.jsonl",
+        ],
+    ));
+    data(run(
+        &dir,
+        &[
+            "--json",
+            "update",
+            "t",
+            "--done",
+            "missing",
+            "--evidence",
+            "file:tracked:99",
+        ],
+    ));
+    data(run(
+        &dir,
+        &[
+            "--json",
+            "update",
+            "t",
+            "--done",
+            "command",
+            "--evidence",
+            "cmd:touch SHOULD_NOT_EXIST",
+        ],
+    ));
+    let checked_output = run(&dir, &["--json", "verify-evidence", "t"]);
+    assert!(!checked_output.status.success());
+    let checked: Value = serde_json::from_slice(&checked_output.stdout).unwrap();
+    let statuses: Vec<_> = checked["data"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        statuses,
+        ["verified", "verified", "missing", "unverified", "verified"]
+    );
+    assert_eq!(checked["data"]["verified"], false);
+    assert!(!dir.join("SHOULD_NOT_EXIST").exists());
+    let resumed = data(run(
+        &dir,
+        &["--json", "resume", "t", "--owner", "other", "--force"],
+    ));
+    assert!(
+        resumed["data"]["pending_intents"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}

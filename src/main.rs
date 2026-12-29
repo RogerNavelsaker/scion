@@ -13,6 +13,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    process::Command as ProcessCommand,
     time::Duration as StdDuration,
 };
 use turso::Database;
@@ -134,6 +135,29 @@ enum Command {
         open_nudge: bool,
         task: Option<String>,
     },
+    Pin {
+        task: String,
+        invariant: String,
+    },
+    Unpin {
+        task: String,
+        index: usize,
+    },
+    Intent {
+        task: String,
+        cmd: String,
+    },
+    Outcome {
+        task: String,
+        intent_id: u64,
+        #[arg(long)]
+        exit: i32,
+        #[arg(long)]
+        evidence: Option<String>,
+    },
+    VerifyEvidence {
+        task: String,
+    },
     Done {
         task: String,
         #[arg(long)]
@@ -166,6 +190,23 @@ struct DoneItem {
     item: String,
     evidence: String,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct GitState {
+    branch: Option<String>,
+    head: Option<String>,
+    dirty: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct IntentRecord {
+    id: u64,
+    cmd: String,
+    outcome: Option<IntentOutcome>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct IntentOutcome {
+    exit: i32,
+    evidence: Option<String>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Handoff {
     task: String,
@@ -182,6 +223,12 @@ struct Handoff {
     next: Vec<String>,
     gotchas: Vec<String>,
     resume: String,
+    #[serde(default)]
+    git: Option<GitState>,
+    #[serde(default)]
+    active_clipboard: Vec<String>,
+    #[serde(default)]
+    intents: Vec<IntentRecord>,
 }
 #[derive(Clone, Debug, Serialize)]
 struct Listed {
@@ -416,9 +463,76 @@ async fn list(
     }
     Ok(out)
 }
+fn git_output(args: &[&str]) -> Option<String> {
+    let root = store_dir().ok()?.parent()?.to_path_buf();
+    let output = ProcessCommand::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+fn git_state() -> Option<GitState> {
+    let head = git_output(&["rev-parse", "--verify", "HEAD"]);
+    git_output(&["rev-parse", "--git-dir"])?;
+    let branch = git_output(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let dirty = !git_output(&["status", "--porcelain", "--untracked-files=normal"])?.is_empty();
+    Some(GitState {
+        branch,
+        head,
+        dirty,
+    })
+}
+fn verify_ref(reference: &str) -> (String, String) {
+    let Some((scheme, value)) = reference.split_once(':') else {
+        return ("invalid".into(), "invalid reference".into());
+    };
+    let root = store_dir()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let exists = match scheme {
+        "file" => {
+            let Some((path, line)) = value.rsplit_once(':') else {
+                return ("missing".into(), "expected file:path:line".into());
+            };
+            line.parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .is_some_and(|n| {
+                    fs::read_to_string(root.join(path))
+                        .is_ok_and(|contents| contents.lines().count() >= n)
+                })
+        }
+        "store" => {
+            let path = Path::new(value);
+            !path.is_absolute()
+                && path
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                && store_dir().is_ok_and(|dir| dir.join(path).exists())
+        }
+        "commit" => git_output(&[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{value}^{{commit}}"),
+        ])
+        .is_some(),
+        "cmd" | "url" => return ("unverified".into(), "scheme is not checked".into()),
+        _ => return ("invalid".into(), "unsupported scheme".into()),
+    };
+    (
+        if exists { "verified" } else { "missing" }.into(),
+        String::new(),
+    )
+}
 fn render(h: &Handoff) -> String {
     format!(
-        "---\ntask: {}\nstatus: {}\nphase: {}\nowner: {}\nupdated: {}\nlease_until: {}\nexpected_until: {}\nproject: {}\n---\n\n# Goal\n{}\n\n# Now\n{}\n\n# Done\n{}\n\n# Next\n{}\n\n# Gotchas\n{}\n\n# Resume\n{}\n",
+        "---\ntask: {}\nstatus: {}\nphase: {}\nowner: {}\nupdated: {}\nlease_until: {}\nexpected_until: {}\nproject: {}\n---\n\n# Goal\n{}\n\n# Now\n{}\n\n# Done\n{}\n\n# Next\n{}\n\n# Gotchas\n{}\n\n# Resume\n{}\n\n# [ACTIVE_CLIPBOARD]\n{}\n",
         h.task,
         status_name(&h.status),
         phase_name(&h.phase),
@@ -432,7 +546,17 @@ fn render(h: &Handoff) -> String {
         items_done(&h.done),
         items(&h.next),
         items(&h.gotchas),
-        h.resume
+        h.resume,
+        if h.active_clipboard.is_empty() {
+            "- (none)".into()
+        } else {
+            h.active_clipboard
+                .iter()
+                .enumerate()
+                .map(|(i, v)| format!("{}. {}", i + 1, v))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
     )
 }
 fn empty(s: &str) -> &str {
@@ -632,6 +756,9 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                 next: vec![],
                 gotchas: vec![],
                 resume: String::new(),
+                git: git_state(),
+                active_clipboard: vec![],
+                intents: vec![],
             };
             append_locked(&h)?;
             Ok(serde_json::to_value(h)?)
@@ -731,6 +858,7 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                 })?;
                 h.expected_until = deadline;
             }
+            h.git = git_state();
             append_locked(&h)?;
             Ok(serde_json::to_value(h)?)
         }
@@ -757,6 +885,10 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                 ));
             }
             let read_record = serde_json::to_value(&h)?;
+            let previous_git = h.git.clone();
+            let current_git = git_state();
+            let git_divergence = serde_json::json!({"branch_changed": previous_git.as_ref().zip(current_git.as_ref()).map(|(a,b)| a.branch != b.branch), "head_changed": previous_git.as_ref().zip(current_git.as_ref()).map(|(a,b)| a.head != b.head), "previous": previous_git, "current": current_git});
+            h.git = current_git;
             h.owner = owner;
             h.phase = Phase::Working;
             renew(&mut h);
@@ -767,7 +899,96 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                 .map(|d| d.evidence.clone())
                 .unwrap_or_else(|| "(no Done evidence yet)".into());
             Ok(
-                serde_json::json!({"handoff":h,"last_done_evidence":evidence,"resume":h.resume,"takeover_steps":["read whole record","acquired exclusive flock","updated owner and renewed updated/lease_until","re-verify last Done evidence before Next"],"record_before_takeover":read_record}),
+                serde_json::json!({"handoff":h,"last_done_evidence":evidence,"resume":h.resume,"takeover_steps":["read whole record","acquired exclusive flock","updated owner and renewed updated/lease_until","re-verify last Done evidence before Next"],"record_before_takeover":read_record,"git_divergence":git_divergence,"pending_intents":h.intents.iter().filter(|i| i.outcome.is_none()).collect::<Vec<_>>()}),
+            )
+        }
+        Command::Pin { task, invariant } => {
+            if invariant.trim().is_empty() {
+                return Err(cli_error(ExitCode::Usage, "invariant must be non-empty"));
+            }
+            let _guard = exclusive_lock()?;
+            let mut h = find_locked(&task)?;
+            guard_owner(&h, None, false)?;
+            h.active_clipboard.push(invariant);
+            renew(&mut h);
+            append_locked(&h)?;
+            Ok(serde_json::to_value(h)?)
+        }
+        Command::Unpin { task, index } => {
+            let _guard = exclusive_lock()?;
+            let mut h = find_locked(&task)?;
+            guard_owner(&h, None, false)?;
+            if index == 0 || index > h.active_clipboard.len() {
+                return Err(cli_error(
+                    ExitCode::Usage,
+                    "pin index out of range (indices start at 1)",
+                ));
+            }
+            h.active_clipboard.remove(index - 1);
+            renew(&mut h);
+            append_locked(&h)?;
+            Ok(serde_json::to_value(h)?)
+        }
+        Command::Intent { task, cmd } => {
+            if cmd.trim().is_empty() {
+                return Err(cli_error(ExitCode::Usage, "command must be non-empty"));
+            }
+            let _guard = exclusive_lock()?;
+            let mut h = find_locked(&task)?;
+            guard_owner(&h, None, false)?;
+            let id = h.intents.last().map_or(1, |i| i.id + 1);
+            h.intents.push(IntentRecord {
+                id,
+                cmd,
+                outcome: None,
+            });
+            renew(&mut h);
+            append_locked(&h)?;
+            Ok(serde_json::json!({"intent_id": id, "handoff": h}))
+        }
+        Command::Outcome {
+            task,
+            intent_id,
+            exit,
+            evidence,
+        } => {
+            if let Some(ref e) = evidence {
+                validate_evidence(e)?;
+            }
+            let _guard = exclusive_lock()?;
+            let mut h = find_locked(&task)?;
+            guard_owner(&h, None, false)?;
+            let intent = h
+                .intents
+                .iter_mut()
+                .find(|i| i.id == intent_id)
+                .ok_or_else(|| cli_error(ExitCode::NotFound, "intent not found"))?;
+            if intent.outcome.is_some() {
+                return Err(cli_error(
+                    ExitCode::Conflict,
+                    "intent already has an outcome",
+                ));
+            }
+            intent.outcome = Some(IntentOutcome { exit, evidence });
+            renew(&mut h);
+            append_locked(&h)?;
+            Ok(serde_json::to_value(h)?)
+        }
+        Command::VerifyEvidence { task } => {
+            let h = find(&task)?;
+            let refs = h.done.iter().map(|d| &d.evidence).chain(
+                h.intents
+                    .iter()
+                    .filter_map(|i| i.outcome.as_ref()?.evidence.as_ref()),
+            );
+            let results: Vec<_> = refs
+                .map(|r| {
+                    let (status, detail) = verify_ref(r);
+                    serde_json::json!({"reference":r,"status":status,"detail":detail})
+                })
+                .collect();
+            Ok(
+                serde_json::json!({"task": task, "verified": results.iter().all(|r| r["status"] == "verified"), "results": results}),
             )
         }
         Command::Check {
@@ -931,12 +1152,14 @@ fn human_output(command: &str, value: &serde_json::Value) -> String {
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect::<Vec<_>>();
             format!(
-                "{}\n{}\n{}\n{}\n{}",
+                "{}\n{}\n{}\n{}\n{}\nGit divergence: {}\nPending intents: {}",
                 style.heading("Resumed handoff"),
                 render(&h),
                 style.heading("Last evidence"),
                 string(value, "last_done_evidence"),
-                ui::list(&steps)
+                ui::list(&steps),
+                value["git_divergence"],
+                value["pending_intents"]
             )
         }
         "list" | "history" => {
@@ -1003,13 +1226,26 @@ fn human_output(command: &str, value: &serde_json::Value) -> String {
             let items = value["items"].as_array().into_iter().flatten();
             let (headers, rows): (Vec<&str>, Vec<Vec<String>>) = match kind.as_str() {
                 "open-nudge" => (
-                    vec!["Task", "Status", "Phase", "Owner"],
+                    vec!["Task", "Status", "Phase", "Owner", "[ACTIVE_CLIPBOARD]"],
                     items
                         .map(|v| {
-                            ["task", "status", "phase", "owner"]
+                            let mut row: Vec<String> = ["task", "status", "phase", "owner"]
                                 .iter()
                                 .map(|key| string(v, key))
-                                .collect()
+                                .collect();
+                            row.push(
+                                v["active_clipboard"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .enumerate()
+                                    .filter_map(|(i, x)| {
+                                        x.as_str().map(|s| format!("{}. {}", i + 1, s))
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("; "),
+                            );
+                            row
                         })
                         .collect(),
                 ),
@@ -1059,6 +1295,11 @@ fn human_output(command: &str, value: &serde_json::Value) -> String {
                 ui::table(&headers, &rows)
             )
         }
+        "pin" | "unpin" | "outcome" => {
+            let h: Handoff = serde_json::from_value(value.clone()).expect("handoff result");
+            render(&h)
+        }
+        "intent" | "verify-evidence" => serde_json::to_string_pretty(value).unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -1075,6 +1316,11 @@ fn command_name(command: &Command) -> &'static str {
         Command::Resume { .. } => "resume",
         Command::Check { .. } => "check",
         Command::Done { .. } => "done",
+        Command::Pin { .. } => "pin",
+        Command::Unpin { .. } => "unpin",
+        Command::Intent { .. } => "intent",
+        Command::Outcome { .. } => "outcome",
+        Command::VerifyEvidence { .. } => "verify-evidence",
     }
 }
 fn cli_command() -> clap::Command {
@@ -1116,7 +1362,16 @@ async fn run() -> Result<()> {
     let result = execute(cli.command).await;
     match result {
         Ok(value) => {
+            let missing_evidence = command == "verify-evidence"
+                && value["results"].as_array().is_some_and(|results| {
+                    results
+                        .iter()
+                        .any(|r| r["status"] == "missing" || r["status"] == "invalid")
+                });
             if quiet {
+                if missing_evidence {
+                    std::process::exit(ExitCode::General as i32);
+                }
                 return Ok(());
             }
             if let Some(script) = value
@@ -1133,6 +1388,9 @@ async fn run() -> Result<()> {
                 OutputMode::Human => {
                     println!("{}", human_output(command, &value));
                 }
+            }
+            if missing_evidence {
+                std::process::exit(ExitCode::General as i32);
             }
             Ok(())
         }
@@ -1191,6 +1449,9 @@ mod tests {
             next: vec!["run tests".into()],
             gotchas: vec![],
             resume: "cargo test".into(),
+            git: None,
+            active_clipboard: vec![],
+            intents: vec![],
         }
     }
 
