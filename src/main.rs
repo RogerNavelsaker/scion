@@ -1324,7 +1324,7 @@ fn command_name(command: &Command) -> &'static str {
     }
 }
 fn cli_command() -> clap::Command {
-    ["json", "robot", "format", "quiet"]
+    ["robot", "format", "quiet"]
         .into_iter()
         .fold(Cli::command(), |cmd, name| {
             cmd.mut_arg(name, |arg| arg.global(true))
@@ -1344,7 +1344,7 @@ async fn run() -> Result<()> {
         Err(error) => {
             let args: Vec<String> = std::env::args().skip(1).collect();
             let mode = OutputMode::for_stdout(&args).unwrap_or(OutputMode::Json);
-            if mode == OutputMode::Human {
+            if mode == OutputMode::Table {
                 error.print()?;
             } else {
                 println!(
@@ -1385,7 +1385,7 @@ async fn run() -> Result<()> {
                 OutputMode::Json => println!("{}", Envelope::success(value).to_json()?),
                 OutputMode::Robot => println!("{}", serde_json::to_string(&value)?),
                 OutputMode::Toon => println!("{}", Envelope::success(value).serialize(mode)?),
-                OutputMode::Human => {
+                OutputMode::Table => {
                     println!("{}", human_output(command, &value));
                 }
             }
@@ -1399,7 +1399,7 @@ async fn run() -> Result<()> {
             let code = e
                 .downcast_ref::<CliError>()
                 .map_or(ExitCode::General, |error| error.code);
-            if mode != OutputMode::Human {
+            if mode != OutputMode::Table {
                 println!(
                     "{}",
                     Envelope::<serde_json::Value>::failure(

@@ -35,7 +35,7 @@ fn data(output: Output) -> Value {
 #[test]
 fn lifecycle_init_new_list_show_update_resume_done() {
     let dir = project("lifecycle");
-    let initialized = data(run(&dir, &["--json", "init"]));
+    let initialized = data(run(&dir, &["--format", "json", "init"]));
     assert_eq!(initialized["ok"], true);
     assert!(dir.join(".scion/handoffs.jsonl").exists());
     assert!(
@@ -47,16 +47,16 @@ fn lifecycle_init_new_list_show_update_resume_done() {
     let created = data(run(
         &dir,
         &[
-            "--json", "new", "task-a", "--goal", "ship it", "--owner", "agent-a",
+            "--format", "json", "new", "task-a", "--goal", "ship it", "--owner", "agent-a",
         ],
     ));
     assert_eq!(created["data"]["phase"], "working");
     let listed = data(run(
         &dir,
-        &["--json", "list", "--phase", "working", "--status", "active"],
+        &["--format", "json", "list", "--phase", "working", "--status", "active"],
     ));
     assert_eq!(listed["data"].as_array().unwrap().len(), 1);
-    let shown = data(run(&dir, &["--json", "show", "task-a"]));
+    let shown = data(run(&dir, &["--format", "json", "show", "task-a"]));
     assert!(
         shown["data"]["view"]
             .as_str()
@@ -90,7 +90,7 @@ fn lifecycle_init_new_list_show_update_resume_done() {
         );
     }
 
-    let reject = run(&dir, &["--json", "update", "task-a", "--done", "checked"]);
+    let reject = run(&dir, &["--format", "json", "update", "task-a", "--done", "checked"]);
     assert!(!reject.status.success());
     let error: Value = serde_json::from_slice(&reject.stdout).unwrap();
     assert_eq!(error["ok"], false);
@@ -103,7 +103,7 @@ fn lifecycle_init_new_list_show_update_resume_done() {
     let updated = data(run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "update",
             "task-a",
             "--now",
@@ -122,7 +122,7 @@ fn lifecycle_init_new_list_show_update_resume_done() {
     let resumed = data(run(
         &dir,
         &[
-            "--json", "resume", "task-a", "--owner", "agent-b", "--force",
+            "--format", "json", "resume", "task-a", "--owner", "agent-b", "--force",
         ],
     ));
     assert_eq!(resumed["data"]["last_done_evidence"], "cmd:cargo test");
@@ -137,12 +137,12 @@ fn lifecycle_init_new_list_show_update_resume_done() {
     );
     assert_eq!(resumed["data"]["handoff"]["owner"], "agent-b");
     assert_eq!(
-        data(run(&dir, &["--json", "check", "--stop-guard", "task-a"]))["data"]["allowed"],
+        data(run(&dir, &["--format", "json", "check", "--stop-guard", "task-a"]))["data"]["allowed"],
         true
     );
     let finished = data(run(
         &dir,
-        &["--json", "done", "task-a", "--evidence", "commit:abc"],
+        &["--format", "json", "done", "task-a", "--evidence", "commit:abc"],
     ));
     assert_eq!(finished["data"]["status"], "done");
     fs::remove_dir_all(dir).unwrap();
@@ -156,7 +156,7 @@ fn list_reports_stale_suspected_from_expired_external_deadline() {
     fs::write(dir.join(".scion/handoffs.jsonl"), format!("{record}\n")).unwrap();
     let listed = data(run(
         &dir,
-        &["--json", "list", "--stale", "--phase", "running_external"],
+        &["--format", "json", "list", "--stale", "--phase", "running_external"],
     ));
     assert_eq!(listed["data"][0]["stale_suspected"], true);
     fs::remove_dir_all(dir).unwrap();
@@ -175,7 +175,7 @@ fn stale_check_uses_phase_deadline_and_does_not_expire_waiting_or_blocked() {
         r#"{{"task":"{task}","status":"active","phase":"{phase}","owner":"a","updated":"2020-01-01T00:00:00+00:00","lease_until":"{lease}","expected_until":"{expected}","project":"p","goal":"g","now":"n","done":[],"next":["cmd"],"gotchas":[],"resume":"cmd"}}"#
     )).collect::<Vec<_>>().join("\n");
     fs::write(dir.join(".scion/handoffs.jsonl"), records).unwrap();
-    let checked = data(run(&dir, &["--json", "check", "--stale-check"]));
+    let checked = data(run(&dir, &["--format", "json", "check", "--stale-check"]));
     let items = checked["data"]["items"].as_array().unwrap();
     let stale = |task: &str| {
         items.iter().find(|x| x["task"] == task).unwrap()["stale_suspected"]
@@ -193,13 +193,13 @@ fn stale_check_uses_phase_deadline_and_does_not_expire_waiting_or_blocked() {
 #[test]
 fn stop_guard_blocks_incomplete_handoff_and_done_requires_evidence() {
     let dir = project("guard");
-    data(run(&dir, &["--json", "new", "guarded", "--goal", "finish"]));
-    let guard = run(&dir, &["--json", "check", "--stop-guard", "guarded"]);
+    data(run(&dir, &["--format", "json", "new", "guarded", "--goal", "finish"]));
+    let guard = run(&dir, &["--format", "json", "check", "--stop-guard", "guarded"]);
     assert!(!guard.status.success());
     let result: Value = serde_json::from_slice(&guard.stdout).unwrap();
     assert_eq!(result["ok"], false);
 
-    let missing_evidence = run(&dir, &["--json", "update", "guarded", "--done", "verified"]);
+    let missing_evidence = run(&dir, &["--format", "json", "update", "guarded", "--done", "verified"]);
     assert!(!missing_evidence.status.success());
     let error: Value = serde_json::from_slice(&missing_evidence.stdout).unwrap();
     assert!(
@@ -214,7 +214,7 @@ fn stop_guard_blocks_incomplete_handoff_and_done_requires_evidence() {
 #[test]
 fn doctor_reports_missing_store_and_completions_generate_shell_script() {
     let dir = project("doctor-completions");
-    let report = data(run(&dir, &["--json", "doctor"]));
+    let report = data(run(&dir, &["--format", "json", "doctor"]));
     assert_eq!(report["data"]["store_root_exists"], false);
     assert_eq!(report["data"]["lock_writable"], false);
     assert_eq!(report["data"]["index_fresh"], false);
@@ -229,13 +229,13 @@ fn doctor_reports_missing_store_and_completions_generate_shell_script() {
 #[test]
 fn concurrent_updates_preserve_all_entries_and_history() {
     let dir = project("concurrent");
-    data(run(&dir, &["--json", "new", "t", "--goal", "g"]));
+    data(run(&dir, &["--format", "json", "new", "t", "--goal", "g"]));
     let mut children = Vec::new();
     for i in 0..12 {
         children.push(
             Command::new(env!("CARGO_BIN_EXE_scion"))
                 .current_dir(&dir)
-                .args(["--json", "update", "t", "--next", &format!("step-{i}")])
+                .args(["--format", "json", "update", "t", "--next", &format!("step-{i}")])
                 .spawn()
                 .unwrap(),
         );
@@ -243,7 +243,7 @@ fn concurrent_updates_preserve_all_entries_and_history() {
     for mut child in children {
         assert!(child.wait().unwrap().success());
     }
-    let history = data(run(&dir, &["--json", "history", "t"]));
+    let history = data(run(&dir, &["--format", "json", "history", "t"]));
     assert_eq!(history["data"].as_array().unwrap().len(), 13);
     assert_eq!(history["data"][12]["next"].as_array().unwrap().len(), 12);
     fs::remove_dir_all(dir).unwrap();
@@ -252,8 +252,8 @@ fn concurrent_updates_preserve_all_entries_and_history() {
 #[test]
 fn lease_terminal_status_and_output_flags() {
     let dir = project("lease");
-    data(run(&dir, &["--json", "new", "t", "--goal", "g"]));
-    let blocked = run(&dir, &["--json", "resume", "t", "--owner", "other"]);
+    data(run(&dir, &["--format", "json", "new", "t", "--goal", "g"]));
+    let blocked = run(&dir, &["--format", "json", "resume", "t", "--owner", "other"]);
     assert_eq!(blocked.status.code(), Some(4));
     assert_eq!(
         serde_json::from_slice::<Value>(&blocked.stdout).unwrap()["ok"],
@@ -261,14 +261,14 @@ fn lease_terminal_status_and_output_flags() {
     );
     data(run(
         &dir,
-        &["--json", "resume", "t", "--owner", "other", "--force"],
+        &["--format", "json", "resume", "t", "--owner", "other", "--force"],
     ));
-    let invalid = run(&dir, &["--json", "done", "t", "--evidence", "nonsense"]);
+    let invalid = run(&dir, &["--format", "json", "done", "t", "--evidence", "nonsense"]);
     assert_eq!(invalid.status.code(), Some(2));
     data(run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "update",
             "t",
             "--status",
@@ -277,38 +277,38 @@ fn lease_terminal_status_and_output_flags() {
             "2020-01-01T00:00:00Z",
         ],
     ));
-    let checked = data(run(&dir, &["--json", "check", "--stale-check", "t"]));
+    let checked = data(run(&dir, &["--format", "json", "check", "--stale-check", "t"]));
     assert_eq!(checked["data"]["items"][0]["stale_suspected"], false);
-    let missing = run(&dir, &["show", "missing", "--json"]);
+    let missing = run(&dir, &["show", "missing", "--format", "json"]);
     assert_eq!(missing.status.code(), Some(3));
     assert_eq!(
         serde_json::from_slice::<Value>(&missing.stdout).unwrap()["ok"],
         false
     );
-    let bad_args = run(&dir, &["--json", "new"]);
+    let bad_args = run(&dir, &["--format", "json", "new"]);
     assert_eq!(bad_args.status.code(), Some(2));
     assert_eq!(
         serde_json::from_slice::<Value>(&bad_args.stdout).unwrap()["ok"],
         false
     );
     assert!(run(&dir, &["--version"]).status.success());
-    assert!(run(&dir, &["--format", "human", "list"]).status.success());
+    assert!(run(&dir, &["--format", "table", "list"]).status.success());
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn stop_guard_throttles_details_without_allowing_stop_and_resets() {
     let dir = project("guard-throttle");
-    data(run(&dir, &["--json", "init"]));
+    data(run(&dir, &["--format", "json", "init"]));
     assert!(
         fs::read_to_string(dir.join(".gitignore"))
             .unwrap()
             .contains(".scion/.stop-guard.json")
     );
-    data(run(&dir, &["--json", "new", "one", "--goal", "g"]));
-    data(run(&dir, &["--json", "new", "two", "--goal", "g"]));
+    data(run(&dir, &["--format", "json", "new", "one", "--goal", "g"]));
+    data(run(&dir, &["--format", "json", "new", "two", "--goal", "g"]));
     let check = |task: &str| {
-        let output = run(&dir, &["--json", "check", "--stop-guard", task]);
+        let output = run(&dir, &["--format", "json", "check", "--stop-guard", task]);
         assert_eq!(output.status.code(), Some(4));
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"]["message"]
             .as_str()
@@ -325,14 +325,14 @@ fn stop_guard_throttles_details_without_allowing_stop_and_resets() {
     fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
     assert!(check("one").contains("Now is empty"));
     assert!(check("two").contains("Now is empty"));
-    data(run(&dir, &["--json", "update", "one", "--now", "work"]));
+    data(run(&dir, &["--format", "json", "update", "one", "--now", "work"]));
     assert!(check("one").contains("Next has no runnable item"));
     data(run(
         &dir,
-        &["--json", "update", "one", "--next", "run", "--resume", "go"],
+        &["--format", "json", "update", "one", "--next", "run", "--resume", "go"],
     ));
-    data(run(&dir, &["--json", "check", "--stop-guard", "one"]));
-    data(run(&dir, &["--json", "update", "one", "--clear-next"]));
+    data(run(&dir, &["--format", "json", "check", "--stop-guard", "one"]));
+    data(run(&dir, &["--format", "json", "update", "one", "--clear-next"]));
     assert!(check("one").contains("Next has no runnable item"));
     fs::remove_dir_all(dir).unwrap();
 }
@@ -341,7 +341,7 @@ fn stop_guard_throttles_details_without_allowing_stop_and_resets() {
 fn typed_errors_and_human_command_output() {
     let dir = project("output");
     let human = |args: &[&str]| {
-        let mut flags = vec!["--format", "human"];
+        let mut flags = vec!["--format", "table"];
         flags.extend_from_slice(args);
         let out = run(&dir, &flags);
         assert!(
@@ -353,13 +353,13 @@ fn typed_errors_and_human_command_output() {
     };
     assert!(human(&["init"]).contains("Initialized"));
     assert!(human(&["new", "not found", "--goal", "goal"]).contains("Created handoff"));
-    let conflict = run(&dir, &["--json", "new", "not found", "--goal", "g"]);
+    let conflict = run(&dir, &["--format", "json", "new", "not found", "--goal", "g"]);
     assert_eq!(conflict.status.code(), Some(4));
-    let missing = run(&dir, &["--json", "show", "invalid task"]);
+    let missing = run(&dir, &["--format", "json", "show", "invalid task"]);
     assert_eq!(missing.status.code(), Some(3));
     let invalid = run(
         &dir,
-        &["--json", "update", "not found", "--phase", "missing"],
+        &["--format", "json", "update", "not found", "--phase", "missing"],
     );
     assert_eq!(invalid.status.code(), Some(2));
     assert!(human(&["list"]).contains("Stale"));
@@ -378,30 +378,30 @@ fn typed_errors_and_human_command_output() {
 #[test]
 fn takeover_guards_update_and_done_by_owner() {
     let dir = project("owner-guard");
-    data(run(&dir, &["--json", "init"]));
+    data(run(&dir, &["--format", "json", "init"]));
     data(run(
         &dir,
-        &["--json", "new", "t", "--goal", "g", "--owner", "a"],
+        &["--format", "json", "new", "t", "--goal", "g", "--owner", "a"],
     ));
     data(run(
         &dir,
-        &["--json", "resume", "t", "--owner", "b", "--force"],
+        &["--format", "json", "resume", "t", "--owner", "b", "--force"],
     ));
     let env_conflict = Command::new(env!("CARGO_BIN_EXE_scion"))
         .current_dir(&dir)
         .env("SCION_OWNER", "a")
-        .args(["--json", "update", "t", "--now", "stale"])
+        .args(["--format", "json", "update", "t", "--now", "stale"])
         .output()
         .unwrap();
     assert_eq!(env_conflict.status.code(), Some(4));
     data(run(
         &dir,
-        &["--json", "update", "t", "--owner", "b", "--now", "current"],
+        &["--format", "json", "update", "t", "--owner", "b", "--now", "current"],
     ));
     for args in [
-        vec!["--json", "update", "t", "--owner", "a", "--now", "stale"],
+        vec!["--format", "json", "update", "t", "--owner", "a", "--now", "stale"],
         vec![
-            "--json",
+            "--format", "json",
             "done",
             "t",
             "--owner",
@@ -441,27 +441,27 @@ fn git_clipboard_intents_and_evidence() {
     git(&["add", "tracked"]);
     git(&["commit", "-m", "initial"]);
     let head = git(&["rev-parse", "HEAD"]);
-    data(run(&dir, &["--json", "init"]));
-    let created = data(run(&dir, &["--json", "new", "t", "--goal", "goal"]));
+    data(run(&dir, &["--format", "json", "init"]));
+    let created = data(run(&dir, &["--format", "json", "new", "t", "--goal", "goal"]));
     assert_eq!(created["data"]["git"]["branch"], "first");
     assert_eq!(created["data"]["git"]["head"], head);
     assert_eq!(created["data"]["git"]["dirty"], true);
-    data(run(&dir, &["--json", "pin", "t", "keep invariant"]));
-    let show = data(run(&dir, &["--json", "show", "t"]));
+    data(run(&dir, &["--format", "json", "pin", "t", "keep invariant"]));
+    let show = data(run(&dir, &["--format", "json", "show", "t"]));
     assert!(
         show["data"]["view"]
             .as_str()
             .unwrap()
             .contains("1. keep invariant")
     );
-    let nudge = data(run(&dir, &["--json", "check", "--open-nudge", "t"]));
+    let nudge = data(run(&dir, &["--format", "json", "check", "--open-nudge", "t"]));
     assert_eq!(
         nudge["data"]["items"][0]["active_clipboard"][0],
         "keep invariant"
     );
     assert!(!run(&dir, &["unpin", "t", "0"]).status.success());
-    data(run(&dir, &["--json", "unpin", "t", "1"]));
-    let intent = data(run(&dir, &["--json", "intent", "t", "dangerous command"]));
+    data(run(&dir, &["--format", "json", "unpin", "t", "1"]));
+    let intent = data(run(&dir, &["--format", "json", "intent", "t", "dangerous command"]));
     assert_eq!(intent["data"]["intent_id"], 1);
     git(&["checkout", "-b", "second"]);
     fs::write(dir.join("tracked"), "changed\n").unwrap();
@@ -469,7 +469,7 @@ fn git_clipboard_intents_and_evidence() {
     git(&["commit", "-m", "change"]);
     let resumed = data(run(
         &dir,
-        &["--json", "resume", "t", "--owner", "other", "--force"],
+        &["--format", "json", "resume", "t", "--owner", "other", "--force"],
     ));
     assert_eq!(resumed["data"]["git_divergence"]["branch_changed"], true);
     assert_eq!(resumed["data"]["git_divergence"]["head_changed"], true);
@@ -480,7 +480,7 @@ fn git_clipboard_intents_and_evidence() {
     data(run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "outcome",
             "t",
             "1",
@@ -498,7 +498,7 @@ fn git_clipboard_intents_and_evidence() {
     let updated = data(run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "update",
             "t",
             "--done",
@@ -513,7 +513,7 @@ fn git_clipboard_intents_and_evidence() {
     data(run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "update",
             "t",
             "--done",
@@ -525,7 +525,7 @@ fn git_clipboard_intents_and_evidence() {
     data(run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "update",
             "t",
             "--done",
@@ -537,7 +537,7 @@ fn git_clipboard_intents_and_evidence() {
     data(run(
         &dir,
         &[
-            "--json",
+            "--format", "json",
             "update",
             "t",
             "--done",
@@ -546,7 +546,7 @@ fn git_clipboard_intents_and_evidence() {
             "cmd:touch SHOULD_NOT_EXIST",
         ],
     ));
-    let checked_output = run(&dir, &["--json", "verify-evidence", "t"]);
+    let checked_output = run(&dir, &["--format", "json", "verify-evidence", "t"]);
     assert!(!checked_output.status.success());
     let checked: Value = serde_json::from_slice(&checked_output.stdout).unwrap();
     let statuses: Vec<_> = checked["data"]["results"]
@@ -563,7 +563,7 @@ fn git_clipboard_intents_and_evidence() {
     assert!(!dir.join("SHOULD_NOT_EXIST").exists());
     let resumed = data(run(
         &dir,
-        &["--json", "resume", "t", "--owner", "other", "--force"],
+        &["--format", "json", "resume", "t", "--owner", "other", "--force"],
     ));
     assert!(
         resumed["data"]["pending_intents"]
