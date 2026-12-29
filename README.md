@@ -33,3 +33,5 @@ Add `--json` to any command for the standard response envelope. Each mutation ap
 `resume` refuses an unexpired lease unless `--force` is supplied. Use `update --status` with `active`, `done`, `failed`, `cancelled`, or `superseded` to record a status; `--clear-next` and `--clear-gotchas` clear those lists. Use `--expected-until` with an RFC 3339 timestamp to override the external deadline. `history <task>` returns all snapshots in append order. Evidence must use a non-empty `store:`, `commit:`, `url:`, `file:`, or `cmd:` reference.
 
 Output supports `--format human|json|robot|toon`, `--json`, `--robot`, and `--quiet`. `check --open-nudge` lists active handoffs.
+
+`check --stop-guard` blocks incomplete active handoffs on every invocation. Repeated identical block details for the same task selection are suppressed for 60 seconds; the conflict exit status is unchanged, and changed reasons are shown immediately. The local `.scion/.stop-guard.json` cache is disposable and ignored by `scion init`.

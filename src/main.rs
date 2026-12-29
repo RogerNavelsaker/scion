@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use rhizome::{completions::CompletionShell, doctor};
@@ -23,6 +23,29 @@ const DB: &str = "index.db";
 const INDEX_SCHEMA_VERSION: u32 = 1;
 const LEASE_MINUTES: i64 = 30;
 const EXTERNAL_HOURS: i64 = 24;
+const STOP_GUARD_THROTTLE_SECONDS: i64 = 60;
+const STOP_GUARD_CACHE: &str = ".stop-guard.json";
+
+#[derive(Debug)]
+struct CliError {
+    code: ExitCode,
+    message: String,
+    human_message: Option<String>,
+}
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.message.fmt(f)
+    }
+}
+impl std::error::Error for CliError {}
+fn cli_error(code: ExitCode, message: impl Into<String>) -> anyhow::Error {
+    CliError {
+        code,
+        message: message.into(),
+        human_message: None,
+    }
+    .into()
+}
 
 #[derive(Parser)]
 #[command(
@@ -171,7 +194,7 @@ fn parse_phase(s: &str) -> Result<Phase> {
         "running_external" => Ok(Phase::RunningExternal),
         "waiting_user" => Ok(Phase::WaitingUser),
         "blocked" => Ok(Phase::Blocked),
-        _ => bail!("invalid phase: {s}"),
+        _ => Err(cli_error(ExitCode::Usage, format!("invalid phase: {s}"))),
     }
 }
 fn parse_status(s: &str) -> Result<Status> {
@@ -181,7 +204,7 @@ fn parse_status(s: &str) -> Result<Status> {
         "failed" => Ok(Status::Failed),
         "cancelled" => Ok(Status::Cancelled),
         "superseded" => Ok(Status::Superseded),
-        _ => bail!("invalid status: {s}"),
+        _ => Err(cli_error(ExitCode::Usage, format!("invalid status: {s}"))),
     }
 }
 fn phase_name(phase: &Phase) -> &'static str {
@@ -251,7 +274,7 @@ fn find(task: &str) -> Result<Handoff> {
     latest_all()?
         .into_iter()
         .find(|h| h.task == task)
-        .ok_or_else(|| anyhow!("task not found: {task}"))
+        .ok_or_else(|| cli_error(ExitCode::NotFound, format!("task not found: {task}")))
 }
 #[cfg(test)]
 fn append(h: &Handoff) -> Result<()> {
@@ -282,16 +305,17 @@ fn find_locked(task: &str) -> Result<Handoff> {
     latest_all_locked(true)?
         .into_iter()
         .find(|h| h.task == task)
-        .ok_or_else(|| anyhow!("task not found: {task}"))
+        .ok_or_else(|| cli_error(ExitCode::NotFound, format!("task not found: {task}")))
 }
 fn validate_evidence(evidence: &str) -> Result<()> {
     let (scheme, value) = evidence
         .split_once(':')
-        .ok_or_else(|| anyhow!("invalid evidence: expected scheme:value"))?;
+        .ok_or_else(|| cli_error(ExitCode::Usage, "invalid evidence: expected scheme:value"))?;
     if !matches!(scheme, "store" | "commit" | "url" | "file" | "cmd") || value.trim().is_empty() {
-        bail!(
-            "invalid evidence: expected non-empty store:, commit:, url:, file:, or cmd: reference"
-        );
+        return Err(cli_error(
+            ExitCode::Usage,
+            "invalid evidence: expected non-empty store:, commit:, url:, file:, or cmd: reference",
+        ));
     }
     Ok(())
 }
@@ -432,6 +456,58 @@ fn renew(h: &mut Handoff) {
     h.lease_until = stamp(t + Duration::minutes(LEASE_MINUTES));
     h.expected_until = stamp(t + Duration::hours(EXTERNAL_HOURS));
 }
+#[derive(Serialize, Deserialize)]
+struct GuardNotice {
+    details: String,
+    emitted_at: i64,
+}
+
+// Called with the store lock held, so simultaneous checks share one throttle window.
+fn throttle_stop_guard(task: Option<&str>, details: &str) -> Result<bool> {
+    let path = store_path(STOP_GUARD_CACHE)?;
+    let mut notices: std::collections::BTreeMap<String, GuardNotice> = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let key = serde_json::to_string(&task)?;
+    let timestamp = now().timestamp();
+    let suppressed = notices.get(&key).is_some_and(|notice| {
+        notice.details == details
+            && timestamp >= notice.emitted_at
+            && timestamp - notice.emitted_at < STOP_GUARD_THROTTLE_SECONDS
+    });
+    if !suppressed {
+        notices.retain(|_, notice| {
+            timestamp >= notice.emitted_at
+                && timestamp - notice.emitted_at < STOP_GUARD_THROTTLE_SECONDS
+        });
+        notices.insert(
+            key,
+            GuardNotice {
+                details: details.to_owned(),
+                emitted_at: timestamp,
+            },
+        );
+        fs::write(path, serde_json::to_vec(&notices)?)?;
+    }
+    Ok(suppressed)
+}
+fn clear_stop_guard_notice(task: Option<&str>) {
+    let Ok(path) = store_path(STOP_GUARD_CACHE) else {
+        return;
+    };
+    let Some(mut notices) = fs::read(&path).ok().and_then(|bytes| {
+        serde_json::from_slice::<std::collections::BTreeMap<String, GuardNotice>>(&bytes).ok()
+    }) else {
+        return;
+    };
+    if let Ok(key) = serde_json::to_string(&task)
+        && notices.remove(&key).is_some()
+        && let Ok(data) = serde_json::to_vec(&notices)
+    {
+        let _ = fs::write(path, data);
+    }
+}
 async fn execute(command: Command) -> Result<serde_json::Value> {
     match command {
         Command::Doctor => {
@@ -459,7 +535,12 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                 "fish" => CompletionShell::Fish,
                 "nushell" => CompletionShell::Nushell,
                 "powershell" => CompletionShell::PowerShell,
-                _ => bail!("unsupported shell: {shell}"),
+                _ => {
+                    return Err(cli_error(
+                        ExitCode::Usage,
+                        format!("unsupported shell: {shell}"),
+                    ));
+                }
             };
             let mut command = cli_command();
             let mut output = Vec::new();
@@ -478,6 +559,7 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                 ".scion/index.db*",
                 ".scion/.index-source.jsonl",
                 ".scion/.lock",
+                ".scion/.stop-guard.json",
             ] {
                 if !s.lines().any(|line| line.trim() == entry) {
                     if !s.is_empty() && !s.ends_with('\n') {
@@ -499,12 +581,18 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             owner,
         } => {
             if task.trim().is_empty() || goal.trim().is_empty() {
-                bail!("task and goal must be non-empty")
+                return Err(cli_error(
+                    ExitCode::Usage,
+                    "task and goal must be non-empty",
+                ));
             }
             ensure_layout()?;
             let _guard = exclusive_lock()?;
             if latest_all_locked(true)?.iter().any(|h| h.task == task) {
-                bail!("task already exists: {task}")
+                return Err(cli_error(
+                    ExitCode::Conflict,
+                    format!("task already exists: {task}"),
+                ));
             }
             let t = now();
             let h = Handoff {
@@ -545,7 +633,10 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                 .filter(|h| h.task == task)
                 .collect();
             if records.is_empty() {
-                bail!("task not found: {task}");
+                return Err(cli_error(
+                    ExitCode::NotFound,
+                    format!("task not found: {task}"),
+                ));
             }
             Ok(serde_json::to_value(records)?)
         }
@@ -583,7 +674,10 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             }
             if let Some(d) = done {
                 let e = evidence.filter(|x| !x.trim().is_empty()).ok_or_else(|| {
-                    anyhow!("--evidence with non-empty value is required when adding --done")
+                    cli_error(
+                        ExitCode::Usage,
+                        "--evidence with non-empty value is required when adding --done",
+                    )
                 })?;
                 validate_evidence(&e)?;
                 h.done.push(DoneItem {
@@ -591,7 +685,7 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                     evidence: e,
                 });
             } else if evidence.is_some() {
-                bail!("--evidence requires --done")
+                return Err(cli_error(ExitCode::Usage, "--evidence requires --done"));
             }
             if let Some(n) = next {
                 h.next.push(n);
@@ -604,8 +698,12 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             }
             renew(&mut h);
             if let Some(deadline) = expected_until {
-                DateTime::parse_from_rfc3339(&deadline)
-                    .context("invalid --expected-until (expected RFC 3339)")?;
+                DateTime::parse_from_rfc3339(&deadline).map_err(|_| {
+                    cli_error(
+                        ExitCode::Usage,
+                        "invalid --expected-until (expected RFC 3339)",
+                    )
+                })?;
                 h.expected_until = deadline;
             }
             append_locked(&h)?;
@@ -620,12 +718,18 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             let mut h = latest_all_locked(true)?
                 .into_iter()
                 .find(|h| h.task == task)
-                .ok_or_else(|| anyhow!("task not found: {task}"))?;
+                .ok_or_else(|| cli_error(ExitCode::NotFound, format!("task not found: {task}")))?;
             if h.status != Status::Active {
-                bail!("cannot resume terminal task: {task}");
+                return Err(cli_error(
+                    ExitCode::Conflict,
+                    format!("cannot resume terminal task: {task}"),
+                ));
             }
             if !force && !expired(&h.lease_until) {
-                bail!("active lease for task {task}; use --force to resume");
+                return Err(cli_error(
+                    ExitCode::Conflict,
+                    format!("active lease for task {task}; use --force to resume"),
+                ));
             }
             let read_record = serde_json::to_value(&h)?;
             h.owner = owner;
@@ -648,9 +752,21 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             task,
         } => {
             if !stale_check && !stop_guard && !open_nudge {
-                bail!("choose --stale-check, --stop-guard or --open-nudge");
+                return Err(cli_error(
+                    ExitCode::Usage,
+                    "choose --stale-check, --stop-guard or --open-nudge",
+                ));
             }
-            let handoffs = latest_all()?;
+            let _guard = if stop_guard {
+                Some(exclusive_lock()?)
+            } else {
+                None
+            };
+            let handoffs = if stop_guard {
+                latest_all_locked(true)?
+            } else {
+                latest_all()?
+            };
             let selected: Vec<_> = handoffs
                 .into_iter()
                 .filter(|h| task.as_deref().is_none_or(|t| t == h.task))
@@ -658,7 +774,10 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             if let Some(task) = task.as_deref()
                 && !selected.iter().any(|h| h.task == task)
             {
-                bail!("task not found: {task}");
+                return Err(cli_error(
+                    ExitCode::NotFound,
+                    format!("task not found: {task}"),
+                ));
             }
             if open_nudge {
                 let open: Vec<_> = selected
@@ -687,14 +806,47 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                 }).collect();
                 let allowed = results.iter().all(|r| r["allowed"] == true);
                 if !allowed {
-                    bail!("stop-guard blocked: {}", serde_json::to_string(&results)?);
+                    let details = serde_json::to_string(&results)?;
+                    let throttled = throttle_stop_guard(task.as_deref(), &details).unwrap_or(false);
+                    let message = if throttled {
+                        "stop-guard blocked (repeated details suppressed)".to_owned()
+                    } else {
+                        format!("stop-guard blocked: {details}")
+                    };
+                    let human_message = if throttled {
+                        message.clone()
+                    } else {
+                        let rows = results
+                            .iter()
+                            .filter(|v| v["allowed"] == false)
+                            .map(|v| {
+                                let task = v["task"].as_str().unwrap_or("");
+                                let reasons = v["reasons"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|v| v.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                format!("{task}: {reasons}")
+                            })
+                            .collect::<Vec<_>>();
+                        format!("stop-guard blocked\n{}", ui::list(&rows))
+                    };
+                    return Err(CliError {
+                        code: ExitCode::Conflict,
+                        message,
+                        human_message: Some(human_message),
+                    }
+                    .into());
                 }
+                clear_stop_guard_notice(task.as_deref());
                 Ok(serde_json::json!({"check":"stop-guard","allowed":true,"items":results}))
             }
         }
         Command::Done { task, evidence } => {
             if evidence.trim().is_empty() {
-                bail!("--evidence must be non-empty")
+                return Err(cli_error(ExitCode::Usage, "--evidence must be non-empty"));
             }
             validate_evidence(&evidence)?;
             let _guard = exclusive_lock()?;
@@ -710,55 +862,178 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
         }
     }
 }
-fn human_output(value: &serde_json::Value) -> String {
+fn human_output(command: &str, value: &serde_json::Value) -> String {
     let style = Style::for_stdout();
-    if let Some(items) = value.as_array() {
-        let rows: Vec<Vec<String>> = items
-            .iter()
-            .map(|item| {
-                ["task", "status", "phase", "owner"]
-                    .iter()
-                    .map(|key| {
-                        item.get(key)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_owned()
-                    })
-                    .collect()
-            })
-            .collect();
-        return ui::table(&["Task", "Status", "Phase", "Owner"], &rows);
-    }
-    if let Some(h) = value.get("handoff").or_else(|| {
-        if value.get("goal").is_some() {
-            Some(value)
-        } else {
-            None
+    let string = |v: &serde_json::Value, key: &str| {
+        v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_owned()
+    };
+    match command {
+        "init" => format!("{} {}", style.ok("Initialized"), string(value, "path")),
+        "new" | "update" | "done" => {
+            let heading = match command {
+                "new" => "Created handoff",
+                "update" => "Updated handoff",
+                _ => "Completed handoff",
+            };
+            let h: Handoff = serde_json::from_value(value.clone()).expect("handoff result");
+            format!("{}\n{}", style.heading(heading), render(&h))
         }
-    }) && let Ok(h) = serde_json::from_value::<Handoff>(h.clone())
-    {
-        return render(&h);
-    }
-    if let Some(object) = value.as_object() {
-        let fields: Vec<(String, String)> = object
+        "show" => string(value, "view"),
+        "resume" => {
+            let h: Handoff =
+                serde_json::from_value(value["handoff"].clone()).expect("resume handoff");
+            let steps = value["takeover_steps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            format!(
+                "{}\n{}\n{}\n{}\n{}",
+                style.heading("Resumed handoff"),
+                render(&h),
+                style.heading("Last evidence"),
+                string(value, "last_done_evidence"),
+                ui::list(&steps)
+            )
+        }
+        "list" | "history" => {
+            let rows = value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    let mut row = ["task", "status", "phase", "owner"]
+                        .iter()
+                        .map(|key| string(item, key))
+                        .collect::<Vec<_>>();
+                    row.push(if command == "history" {
+                        string(item, "updated")
+                    } else if item["stale_suspected"] == true {
+                        "yes".to_owned()
+                    } else {
+                        "no".to_owned()
+                    });
+                    row
+                })
+                .collect::<Vec<_>>();
+            let last = if command == "history" {
+                "Updated"
+            } else {
+                "Stale"
+            };
+            format!(
+                "{}\n{}",
+                style.heading(if command == "history" {
+                    "History"
+                } else {
+                    "Handoffs"
+                }),
+                ui::table(&["Task", "Status", "Phase", "Owner", last], &rows)
+            )
+        }
+        "doctor" => {
+            let fields: Vec<(String, String)> = [
+                "store_root_exists",
+                "lock_writable",
+                "index_fresh",
+                "schema_version",
+            ]
             .iter()
-            .map(|(key, value)| {
+            .map(|key| {
                 (
                     key.replace('_', " "),
                     value
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| value.to_string()),
+                        .get(key)
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "unknown".into()),
                 )
             })
             .collect();
-        let refs: Vec<(&str, &str)> = fields
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        return ui::sections(&[(&style.heading("Scion"), &refs)]);
+            let refs = fields
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect::<Vec<_>>();
+            ui::sections(&[(&style.heading("Doctor"), &refs)])
+        }
+        "check" => {
+            let kind = string(value, "check");
+            let items = value["items"].as_array().into_iter().flatten();
+            let (headers, rows): (Vec<&str>, Vec<Vec<String>>) = match kind.as_str() {
+                "open-nudge" => (
+                    vec!["Task", "Status", "Phase", "Owner"],
+                    items
+                        .map(|v| {
+                            ["task", "status", "phase", "owner"]
+                                .iter()
+                                .map(|key| string(v, key))
+                                .collect()
+                        })
+                        .collect(),
+                ),
+                "stale-check" => (
+                    vec!["Task", "Phase", "Stale", "Deadline"],
+                    items
+                        .map(|v| {
+                            vec![
+                                string(v, "task"),
+                                string(v, "phase"),
+                                if v["stale_suspected"] == true {
+                                    "yes".into()
+                                } else {
+                                    "no".into()
+                                },
+                                string(v, "deadline"),
+                            ]
+                        })
+                        .collect(),
+                ),
+                _ => (
+                    vec!["Task", "Allowed", "Reasons"],
+                    items
+                        .map(|v| {
+                            vec![
+                                string(v, "task"),
+                                if v["allowed"] == true {
+                                    "yes".into()
+                                } else {
+                                    "no".into()
+                                },
+                                v["reasons"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|x| x.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            ]
+                        })
+                        .collect(),
+                ),
+            };
+            format!(
+                "{}\n{}",
+                style.heading(&format!("Check: {kind}")),
+                ui::table(&headers, &rows)
+            )
+        }
+        _ => String::new(),
     }
-    value.to_string()
+}
+fn command_name(command: &Command) -> &'static str {
+    match command {
+        Command::Init => "init",
+        Command::Doctor => "doctor",
+        Command::Completions { .. } => "completions",
+        Command::New { .. } => "new",
+        Command::List { .. } => "list",
+        Command::History { .. } => "history",
+        Command::Show { .. } => "show",
+        Command::Update { .. } => "update",
+        Command::Resume { .. } => "resume",
+        Command::Check { .. } => "check",
+        Command::Done { .. } => "done",
+    }
 }
 fn cli_command() -> clap::Command {
     ["json", "robot", "format", "quiet"]
@@ -795,6 +1070,7 @@ async fn run() -> Result<()> {
     };
     let mode = cli.output.resolve();
     let quiet = cli.output.quiet;
+    let command = command_name(&cli.command);
     let result = execute(cli.command).await;
     match result {
         Ok(value) => {
@@ -813,35 +1089,16 @@ async fn run() -> Result<()> {
                 OutputMode::Robot => println!("{}", serde_json::to_string(&value)?),
                 OutputMode::Toon => println!("{}", Envelope::success(value).serialize(mode)?),
                 OutputMode::Human => {
-                    if let Some(view) = value.get("view") {
-                        println!("{}", view.as_str().unwrap_or_default());
-                    } else {
-                        println!("{}", human_output(&value));
-                    }
+                    println!("{}", human_output(command, &value));
                 }
             }
             Ok(())
         }
         Err(e) => {
             let message = format!("{e:#}");
-            let code = if message.contains("not found") {
-                ExitCode::NotFound
-            } else if message.contains("already exists")
-                || message.contains("active lease")
-                || message.contains("stop-guard blocked")
-                || message.contains("terminal task")
-            {
-                ExitCode::Conflict
-            } else if message.contains("invalid")
-                || message.contains("requires")
-                || message.contains("must be")
-                || message.contains("choose --")
-                || message.contains("unsupported shell")
-            {
-                ExitCode::Usage
-            } else {
-                ExitCode::General
-            };
+            let code = e
+                .downcast_ref::<CliError>()
+                .map_or(ExitCode::General, |error| error.code);
             if mode != OutputMode::Human {
                 println!(
                     "{}",
@@ -856,7 +1113,9 @@ async fn run() -> Result<()> {
                     "{}",
                     ui::diagnostic(
                         ui::DiagnosticLevel::Error,
-                        &format!("{e:#}"),
+                        e.downcast_ref::<CliError>()
+                            .and_then(|error| error.human_message.as_deref())
+                            .unwrap_or(&message),
                         Style::for_stderr()
                     )
                 );

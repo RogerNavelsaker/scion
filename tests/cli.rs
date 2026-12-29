@@ -295,3 +295,82 @@ fn lease_terminal_status_and_output_flags() {
     assert!(run(&dir, &["--format", "human", "list"]).status.success());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn stop_guard_throttles_details_without_allowing_stop_and_resets() {
+    let dir = project("guard-throttle");
+    data(run(&dir, &["--json", "init"]));
+    assert!(
+        fs::read_to_string(dir.join(".gitignore"))
+            .unwrap()
+            .contains(".scion/.stop-guard.json")
+    );
+    data(run(&dir, &["--json", "new", "one", "--goal", "g"]));
+    data(run(&dir, &["--json", "new", "two", "--goal", "g"]));
+    let check = |task: &str| {
+        let output = run(&dir, &["--json", "check", "--stop-guard", task]);
+        assert_eq!(output.status.code(), Some(4));
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(check("one").contains("Now is empty"));
+    assert!(check("one").contains("suppressed"));
+    let cache_path = dir.join(".scion/.stop-guard.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    for notice in cache.as_object_mut().unwrap().values_mut() {
+        notice["emitted_at"] = 0.into();
+    }
+    fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    assert!(check("one").contains("Now is empty"));
+    assert!(check("two").contains("Now is empty"));
+    data(run(&dir, &["--json", "update", "one", "--now", "work"]));
+    assert!(check("one").contains("Next has no runnable item"));
+    data(run(
+        &dir,
+        &["--json", "update", "one", "--next", "run", "--resume", "go"],
+    ));
+    data(run(&dir, &["--json", "check", "--stop-guard", "one"]));
+    data(run(&dir, &["--json", "update", "one", "--clear-next"]));
+    assert!(check("one").contains("Next has no runnable item"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn typed_errors_and_human_command_output() {
+    let dir = project("output");
+    let human = |args: &[&str]| {
+        let mut flags = vec!["--format", "human"];
+        flags.extend_from_slice(args);
+        let out = run(&dir, &flags);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(human(&["init"]).contains("Initialized"));
+    assert!(human(&["new", "not found", "--goal", "goal"]).contains("Created handoff"));
+    let conflict = run(&dir, &["--json", "new", "not found", "--goal", "g"]);
+    assert_eq!(conflict.status.code(), Some(4));
+    let missing = run(&dir, &["--json", "show", "invalid task"]);
+    assert_eq!(missing.status.code(), Some(3));
+    let invalid = run(
+        &dir,
+        &["--json", "update", "not found", "--phase", "missing"],
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(human(&["list"]).contains("Stale"));
+    assert!(human(&["history", "not found"]).contains("Updated"));
+    assert!(human(&["check", "--open-nudge"]).contains("Check: open-nudge"));
+    assert!(human(&["doctor"]).contains("Doctor"));
+    assert!(human(&["show", "not found"]).contains("# Goal"));
+    assert!(human(&["update", "not found", "--now", "work"]).contains("Updated handoff"));
+    assert!(
+        human(&["resume", "not found", "--owner", "other", "--force"]).contains("Last evidence")
+    );
+    assert!(human(&["done", "not found", "--evidence", "cmd:test"]).contains("Completed handoff"));
+    fs::remove_dir_all(dir).unwrap();
+}
