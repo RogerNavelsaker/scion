@@ -587,17 +587,10 @@ fn git_clipboard_intents_and_evidence() {
     let checked_output = run(&dir, &["--format", "json", "verify-evidence", "t"]);
     assert!(!checked_output.status.success());
     let checked: Value = serde_json::from_slice(&checked_output.stdout).unwrap();
-    let statuses: Vec<_> = checked["data"]["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["status"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        statuses,
-        ["verified", "verified", "missing", "unverified", "verified"]
-    );
-    assert_eq!(checked["data"]["verified"], false);
+    assert_eq!(checked["ok"], false);
+    let msg = checked["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("\"verified\":false"));
+    assert!(msg.contains("\"status\":\"missing\""));
     assert!(!dir.join("SHOULD_NOT_EXIST").exists());
     let resumed = data(run(
         &dir,
@@ -673,4 +666,106 @@ fn todo_lifecycle_filtering_and_formats() {
     let toon_str = String::from_utf8_lossy(&toon_out.stdout);
     assert!(toon_str.contains("ok: true"));
     assert!(toon_str.contains("t-1"));
+}
+
+#[test]
+fn verify_evidence_rejects_path_traversal_and_emits_failure() {
+    let dir = project("verify-evidence-traversal");
+    data(run(&dir, &["--format", "json", "init"]));
+    data(run(
+        &dir,
+        &["--format", "json", "new", "task-ev", "--goal", "check"],
+    ));
+    data(run(
+        &dir,
+        &[
+            "--format",
+            "json",
+            "update",
+            "task-ev",
+            "--done",
+            "escape",
+            "--evidence",
+            "file:../../etc/passwd:1",
+        ],
+    ));
+    data(run(
+        &dir,
+        &[
+            "--format",
+            "json",
+            "update",
+            "task-ev",
+            "--done",
+            "abs",
+            "--evidence",
+            "file:/etc/passwd:1",
+        ],
+    ));
+
+    let out = run(&dir, &["--format", "json", "verify-evidence", "task-ev"]);
+    assert!(!out.status.success());
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    let msg = body["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("missing"), "expected missing in {msg}");
+}
+
+#[test]
+fn uninitialized_list_and_failing_update_do_not_create_store() {
+    let dir = project("uninitialized-readonly");
+    let listed = data(run(&dir, &["--format", "json", "list"]));
+    assert_eq!(listed["ok"], true);
+    assert_eq!(listed["data"].as_array().unwrap().len(), 0);
+    assert!(!dir.join(".scion").exists());
+
+    let out = run(
+        &dir,
+        &["--format", "json", "update", "missing-task", "--now", "x"],
+    );
+    assert!(!out.status.success());
+    let err: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err["ok"], false);
+    assert!(!dir.join(".scion").exists());
+}
+
+#[test]
+fn capabilities_includes_nested_todo_subcommands() {
+    let dir = project("capabilities-todo");
+    let caps = data(run(&dir, &["--format", "json", "capabilities"]));
+    let text = serde_json::to_string(&caps).unwrap();
+    assert!(text.contains("todo"));
+    assert!(text.contains("add"));
+}
+
+#[test]
+fn pin_respects_owner_and_force() {
+    let dir = project("pin-owner-force");
+    data(run(&dir, &["--format", "json", "init"]));
+    data(run(
+        &dir,
+        &[
+            "--format", "json", "new", "task-pin", "--goal", "pin", "--owner", "alice",
+        ],
+    ));
+
+    let denied = run(
+        &dir,
+        &[
+            "--format", "json", "pin", "task-pin", "inv-1", "--owner", "bob",
+        ],
+    );
+    assert!(!denied.status.success());
+
+    let forced = data(run(
+        &dir,
+        &[
+            "--format", "json", "pin", "task-pin", "inv-1", "--owner", "bob", "--force",
+        ],
+    ));
+    assert_eq!(forced["ok"], true);
+    assert_eq!(
+        forced["data"]["active_clipboard"].as_array().unwrap(),
+        &[Value::String("inv-1".into())]
+    );
 }

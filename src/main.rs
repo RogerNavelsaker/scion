@@ -142,14 +142,26 @@ enum Command {
     Pin {
         task: String,
         invariant: String,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        force: bool,
     },
     Unpin {
         task: String,
         index: usize,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        force: bool,
     },
     Intent {
         task: String,
         cmd: String,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        force: bool,
     },
     Outcome {
         task: String,
@@ -158,6 +170,10 @@ enum Command {
         exit: i32,
         #[arg(long)]
         evidence: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        force: bool,
     },
     VerifyEvidence {
         task: String,
@@ -428,9 +444,10 @@ fn append_locked(h: &Handoff) -> Result<()> {
         bail!("every Done item requires non-empty evidence");
     }
     ensure_layout()?;
+    let mut buf = serde_json::to_vec(h)?;
+    buf.push(b'\n');
     let mut f = OpenOptions::new().append(true).open(store_path(LOG)?)?;
-    serde_json::to_writer(&mut f, h)?;
-    f.write_all(b"\n")?;
+    f.write_all(&buf)?;
     f.sync_all()?;
     Ok(())
 }
@@ -448,14 +465,10 @@ fn read_todos_locked(lock_held: bool) -> Result<Vec<TodoItem>> {
     } else {
         None
     };
-    let content = fs::read_to_string(&path)?;
+    let mut r = jsonl::open_jsonl(path)?;
     let mut items = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        items.push(serde_json::from_str::<TodoItem>(trimmed)?);
+    while let Some(item) = r.read_next::<TodoItem>()? {
+        items.push(item);
     }
     Ok(items)
 }
@@ -473,6 +486,9 @@ fn next_todo_id(items: &[TodoItem]) -> String {
     format!("t-{}", max_num + 1)
 }
 fn transition_todo(id: &str, new_status: TodoStatus) -> Result<TodoItem> {
+    if !store_path(TODOS_LOG)?.exists() {
+        return Err(cli_error(ExitCode::NotFound, format!("todo not found: {id}")));
+    }
     let _lock = exclusive_lock()?;
     let mut items = read_todos_locked(true)?;
     let ts = stamp(now());
@@ -542,6 +558,9 @@ async fn list(
     status: Option<String>,
     only_stale: bool,
 ) -> Result<Vec<Listed>> {
+    if !store_path(LOG)?.exists() {
+        return Ok(Vec::new());
+    }
     let db = rebuild().await?;
     let conn = db.connect()?;
     let mut rows = conn
@@ -602,13 +621,19 @@ fn verify_ref(reference: &str) -> (String, String) {
             let Some((path, line)) = value.rsplit_once(':') else {
                 return ("missing".into(), "expected file:path:line".into());
             };
-            line.parse::<usize>()
-                .ok()
-                .filter(|n| *n > 0)
-                .is_some_and(|n| {
-                    fs::read_to_string(root.join(path))
-                        .is_ok_and(|contents| contents.lines().count() >= n)
-                })
+            let rel = Path::new(path);
+            !rel.is_absolute()
+                && rel
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                && line
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .is_some_and(|n| {
+                        fs::read_to_string(root.join(rel))
+                            .is_ok_and(|contents| contents.lines().count() >= n)
+                    })
         }
         "store" => {
             let path = Path::new(value);
@@ -762,17 +787,7 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             let root = store_dir();
             let initialized = root.as_ref().is_ok_and(|r| r.join(LOG).exists());
             let handoffs = if initialized {
-                let content = fs::read_to_string(root.as_ref().expect("root").join(LOG))?;
-                let mut latest = std::collections::HashMap::new();
-                for line in content.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let h: Handoff = serde_json::from_str(trimmed)?;
-                    latest.insert(h.task.clone(), h);
-                }
-                latest.len()
+                latest_all()?.len()
             } else {
                 0
             };
@@ -925,6 +940,12 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             gotchas,
             resume,
         } => {
+            if !store_path(LOG)?.exists() {
+                return Err(cli_error(
+                    ExitCode::NotFound,
+                    format!("task not found: {task}"),
+                ));
+            }
             let _guard = exclusive_lock()?;
             let mut h = find_locked(&task)?;
             guard_owner(&h, owner.as_deref(), force)?;
@@ -982,6 +1003,12 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             Ok(serde_json::to_value(h)?)
         }
         Command::Resume { task, owner, force } => {
+            if !store_path(LOG)?.exists() {
+                return Err(cli_error(
+                    ExitCode::NotFound,
+                    format!("task not found: {task}"),
+                ));
+            }
             let _guard = FileLock::acquire(
                 store_path(".lock")?,
                 LockMode::Exclusive,
@@ -1021,22 +1048,44 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                 serde_json::json!({"handoff":h,"last_done_evidence":evidence,"resume":h.resume,"takeover_steps":["read whole record","acquired exclusive flock","updated owner and renewed updated/lease_until","re-verify last Done evidence before Next"],"record_before_takeover":read_record,"git_divergence":git_divergence,"pending_intents":h.intents.iter().filter(|i| i.outcome.is_none()).collect::<Vec<_>>()}),
             )
         }
-        Command::Pin { task, invariant } => {
+        Command::Pin {
+            task,
+            invariant,
+            owner,
+            force,
+        } => {
             if invariant.trim().is_empty() {
                 return Err(cli_error(ExitCode::Usage, "invariant must be non-empty"));
             }
+            if !store_path(LOG)?.exists() {
+                return Err(cli_error(
+                    ExitCode::NotFound,
+                    format!("task not found: {task}"),
+                ));
+            }
             let _guard = exclusive_lock()?;
             let mut h = find_locked(&task)?;
-            guard_owner(&h, None, false)?;
+            guard_owner(&h, owner.as_deref(), force)?;
             h.active_clipboard.push(invariant);
             renew(&mut h);
             append_locked(&h)?;
             Ok(serde_json::to_value(h)?)
         }
-        Command::Unpin { task, index } => {
+        Command::Unpin {
+            task,
+            index,
+            owner,
+            force,
+        } => {
+            if !store_path(LOG)?.exists() {
+                return Err(cli_error(
+                    ExitCode::NotFound,
+                    format!("task not found: {task}"),
+                ));
+            }
             let _guard = exclusive_lock()?;
             let mut h = find_locked(&task)?;
-            guard_owner(&h, None, false)?;
+            guard_owner(&h, owner.as_deref(), force)?;
             if index == 0 || index > h.active_clipboard.len() {
                 return Err(cli_error(
                     ExitCode::Usage,
@@ -1048,13 +1097,24 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             append_locked(&h)?;
             Ok(serde_json::to_value(h)?)
         }
-        Command::Intent { task, cmd } => {
+        Command::Intent {
+            task,
+            cmd,
+            owner,
+            force,
+        } => {
             if cmd.trim().is_empty() {
                 return Err(cli_error(ExitCode::Usage, "command must be non-empty"));
             }
+            if !store_path(LOG)?.exists() {
+                return Err(cli_error(
+                    ExitCode::NotFound,
+                    format!("task not found: {task}"),
+                ));
+            }
             let _guard = exclusive_lock()?;
             let mut h = find_locked(&task)?;
-            guard_owner(&h, None, false)?;
+            guard_owner(&h, owner.as_deref(), force)?;
             let id = h.intents.last().map_or(1, |i| i.id + 1);
             h.intents.push(IntentRecord {
                 id,
@@ -1070,13 +1130,21 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             intent_id,
             exit,
             evidence,
+            owner,
+            force,
         } => {
             if let Some(ref e) = evidence {
                 validate_evidence(e)?;
             }
+            if !store_path(LOG)?.exists() {
+                return Err(cli_error(
+                    ExitCode::NotFound,
+                    format!("task not found: {task}"),
+                ));
+            }
             let _guard = exclusive_lock()?;
             let mut h = find_locked(&task)?;
-            guard_owner(&h, None, false)?;
+            guard_owner(&h, owner.as_deref(), force)?;
             let intent = h
                 .intents
                 .iter_mut()
@@ -1122,12 +1190,15 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                     "choose --stale-check, --stop-guard or --open-nudge",
                 ));
             }
-            let _guard = if stop_guard {
+            let log_exists = store_path(LOG)?.exists();
+            let _guard = if stop_guard && log_exists {
                 Some(exclusive_lock()?)
             } else {
                 None
             };
-            let handoffs = if stop_guard {
+            let handoffs = if !log_exists {
+                Vec::new()
+            } else if stop_guard {
                 latest_all_locked(true)?
             } else {
                 latest_all()?
@@ -1219,6 +1290,12 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                 return Err(cli_error(ExitCode::Usage, "--evidence must be non-empty"));
             }
             validate_evidence(&evidence)?;
+            if !store_path(LOG)?.exists() {
+                return Err(cli_error(
+                    ExitCode::NotFound,
+                    format!("task not found: {task}"),
+                ));
+            }
             let _guard = exclusive_lock()?;
             let mut h = find_locked(&task)?;
             guard_owner(&h, owner.as_deref(), force)?;
@@ -1463,7 +1540,38 @@ fn human_output(command: &str, value: &serde_json::Value) -> String {
             let h: Handoff = serde_json::from_value(value.clone()).expect("handoff result");
             render(&h)
         }
-        "intent" | "verify-evidence" => serde_json::to_string_pretty(value).unwrap_or_default(),
+        "intent" => {
+            let id = value["intent_id"].as_u64().unwrap_or_default();
+            let h: Handoff =
+                serde_json::from_value(value["handoff"].clone()).expect("handoff result");
+            format!("{}\n{}", style.ok(&format!("Intent #{id}")), render(&h))
+        }
+        "verify-evidence" => {
+            let task = string(value, "task");
+            let verified = value["verified"].as_bool().unwrap_or(false);
+            let rows = value["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| {
+                    vec![
+                        string(r, "reference"),
+                        string(r, "status"),
+                        string(r, "detail"),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let header = if verified {
+                style.ok(&format!("Evidence verified: {task}"))
+            } else {
+                style.err(&format!("Evidence failed: {task}"))
+            };
+            format!(
+                "{}\n{}",
+                header,
+                ui::table(&["Reference", "Status", "Detail"], &rows)
+            )
+        }
         "todo-list" => {
             let rows = value
                 .as_array()
@@ -1587,7 +1695,18 @@ async fn run() -> Result<ExitCode> {
             }
             match mode {
                 OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
-                    println!("{}", Envelope::success(value).serialize(mode)?)
+                    if missing_evidence {
+                        println!(
+                            "{}",
+                            Envelope::<serde_json::Value>::failure(
+                                "general",
+                                format!("evidence verification failed: {}", value),
+                            )
+                            .serialize(mode)?
+                        );
+                    } else {
+                        println!("{}", Envelope::success(value).serialize(mode)?);
+                    }
                 }
                 OutputMode::Table => {
                     println!("{}", human_output(command, &value));
