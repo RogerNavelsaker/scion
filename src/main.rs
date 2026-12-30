@@ -1,11 +1,11 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use rhizome::{completions::CompletionShell, doctor};
 use rhizome::{
     index, jsonl,
     lock::{FileLock, LockMode},
-    output::{Envelope, ExitCode, OutputArgs, OutputMode},
+    output::{Envelope, ErrorCode, ExitCode, OutputArgs, OutputMode, emit_failure},
     ui::{self, Icon, Style},
 };
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Init,
+    Status,
     Doctor,
     Capabilities,
     Completions {
@@ -460,18 +461,7 @@ fn read_todos_locked(lock_held: bool) -> Result<Vec<TodoItem>> {
 }
 fn write_todos_locked(items: &[TodoItem]) -> Result<()> {
     let path = store_path(TODOS_LOG)?;
-    let mut out = String::new();
-    for item in items {
-        out.push_str(&serde_json::to_string(item)?);
-        out.push('\n');
-    }
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)?;
-    f.write_all(out.as_bytes())?;
-    f.sync_all()?;
+    jsonl::atomic_write_jsonl(&path, items)?;
     Ok(())
 }
 fn next_todo_id(items: &[TodoItem]) -> String {
@@ -747,28 +737,56 @@ fn throttle_stop_guard(task: Option<&str>, details: &str) -> Result<bool> {
                 emitted_at: timestamp,
             },
         );
-        fs::write(path, serde_json::to_vec(&notices)?)?;
+        jsonl::atomic_write(&path, &serde_json::to_vec(&notices)?)?;
     }
     Ok(suppressed)
 }
-fn clear_stop_guard_notice(task: Option<&str>) {
-    let Ok(path) = store_path(STOP_GUARD_CACHE) else {
-        return;
-    };
-    let Some(mut notices) = fs::read(&path).ok().and_then(|bytes| {
-        serde_json::from_slice::<std::collections::BTreeMap<String, GuardNotice>>(&bytes).ok()
-    }) else {
-        return;
-    };
-    if let Ok(key) = serde_json::to_string(&task)
-        && notices.remove(&key).is_some()
-        && let Ok(data) = serde_json::to_vec(&notices)
-    {
-        let _ = fs::write(path, data);
+fn clear_stop_guard_notice(task: Option<&str>) -> Result<()> {
+    let path = store_path(STOP_GUARD_CACHE)?;
+    if !path.exists() {
+        return Ok(());
     }
+    let bytes = fs::read(&path)?;
+    let mut notices: std::collections::BTreeMap<String, GuardNotice> =
+        serde_json::from_slice(&bytes)?;
+    let key = serde_json::to_string(&task)?;
+    if notices.remove(&key).is_some() {
+        let data = serde_json::to_vec(&notices)?;
+        jsonl::atomic_write(&path, &data)?;
+    }
+    Ok(())
 }
 async fn execute(command: Command) -> Result<serde_json::Value> {
     match command {
+        Command::Status => {
+            let root = store_dir();
+            let initialized = root.as_ref().is_ok_and(|r| r.join(LOG).exists());
+            let handoffs = if initialized {
+                let content = fs::read_to_string(root.as_ref().expect("root").join(LOG))?;
+                let mut latest = std::collections::HashMap::new();
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let h: Handoff = serde_json::from_str(trimmed)?;
+                    latest.insert(h.task.clone(), h);
+                }
+                latest.len()
+            } else {
+                0
+            };
+            let todos = if root.as_ref().is_ok_and(|r| r.join(TODOS_LOG).exists()) {
+                read_todos_locked(false)?.len()
+            } else {
+                0
+            };
+            Ok(serde_json::json!({
+                "initialized": initialized,
+                "handoffs": handoffs,
+                "todos": todos,
+            }))
+        }
         Command::Doctor => {
             let root = store_dir()?;
             let source = root.join(".index-source.jsonl");
@@ -1187,7 +1205,7 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                     }
                     .into());
                 }
-                clear_stop_guard_notice(task.as_deref());
+                clear_stop_guard_notice(task.as_deref())?;
                 Ok(serde_json::json!({"check":"stop-guard","allowed":true,"items":results}))
             }
         }
@@ -1261,6 +1279,12 @@ fn human_output(command: &str, value: &serde_json::Value) -> String {
     };
     match command {
         "init" => format!("{} {}", style.ok("Initialized"), string(value, "path")),
+        "status" => format!(
+            "initialized: {}\nhandoffs: {}\ntodos: {}",
+            value["initialized"].as_bool().unwrap_or(false),
+            value["handoffs"].as_u64().unwrap_or(0),
+            value["todos"].as_u64().unwrap_or(0),
+        ),
         "new" | "update" | "done" => {
             let heading = match command {
                 "new" => "Created handoff",
@@ -1473,6 +1497,7 @@ fn human_output(command: &str, value: &serde_json::Value) -> String {
 fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Init => "init",
+        Command::Status => "status",
         Command::Doctor => "doctor",
         Command::Capabilities => "capabilities",
         Command::Completions { .. } => "completions",
@@ -1522,11 +1547,7 @@ async fn run() -> Result<ExitCode> {
             if mode == OutputMode::Table {
                 error.print()?;
             } else {
-                println!(
-                    "{}",
-                    Envelope::<serde_json::Value>::failure("usage", error.to_string())
-                        .serialize(mode)?
-                );
+                emit_failure(mode, ErrorCode::Usage, error.to_string(), false)?;
             }
             return Ok(ExitCode::Usage);
         }
@@ -1583,15 +1604,14 @@ async fn run() -> Result<ExitCode> {
                 .downcast_ref::<CliError>()
                 .map_or(ExitCode::General, |error| error.code);
             if mode != OutputMode::Table {
-                println!(
-                    "{}",
-                    Envelope::<serde_json::Value>::failure(
-                        format!("{code:?}").to_lowercase(),
-                        &message
-                    )
-                    .serialize(mode)?
-                );
-            } else {
+                let error_code = match code {
+                    ExitCode::Usage => ErrorCode::Usage,
+                    ExitCode::NotFound => ErrorCode::NotFound,
+                    ExitCode::Conflict => ErrorCode::Conflict,
+                    _ => ErrorCode::General,
+                };
+                emit_failure(mode, error_code, &message, quiet)?;
+            } else if !quiet {
                 eprintln!(
                     "{}",
                     ui::diagnostic(
