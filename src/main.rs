@@ -64,8 +64,10 @@ struct Cli {
 enum Command {
     Init,
     Doctor,
+    Capabilities,
     Completions {
-        shell: String,
+        #[arg(value_enum)]
+        shell: CompletionShell,
     },
     New {
         task: String,
@@ -674,20 +676,8 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                 "schema_version": report.schema_version,
             }))
         }
+        Command::Capabilities => Ok(serde_json::Value::Null),
         Command::Completions { shell } => {
-            let shell = match shell.as_str() {
-                "bash" => CompletionShell::Bash,
-                "zsh" => CompletionShell::Zsh,
-                "fish" => CompletionShell::Fish,
-                "nushell" => CompletionShell::Nushell,
-                "powershell" => CompletionShell::PowerShell,
-                _ => {
-                    return Err(cli_error(
-                        ExitCode::Usage,
-                        format!("unsupported shell: {shell}"),
-                    ));
-                }
-            };
             let mut command = cli_command();
             let mut output = Vec::new();
             rhizome::completions::generate_completions(&mut command, shell, &mut output);
@@ -1307,6 +1297,7 @@ fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Init => "init",
         Command::Doctor => "doctor",
+        Command::Capabilities => "capabilities",
         Command::Completions { .. } => "completions",
         Command::New { .. } => "new",
         Command::List { .. } => "list",
@@ -1330,7 +1321,7 @@ fn cli_command() -> clap::Command {
             cmd.mut_arg(name, |arg| arg.global(true))
         })
 }
-async fn run() -> Result<()> {
+async fn run() -> Result<ExitCode> {
     let cli = match cli_command().try_get_matches() {
         Ok(matches) => Cli::from_arg_matches(&matches)?,
         Err(error)
@@ -1353,7 +1344,7 @@ async fn run() -> Result<()> {
                         .serialize(mode)?
                 );
             }
-            std::process::exit(ExitCode::Usage as i32);
+            return Ok(ExitCode::Usage);
         }
     };
     let mode = cli.output.resolve();
@@ -1370,29 +1361,37 @@ async fn run() -> Result<()> {
                 });
             if quiet {
                 if missing_evidence {
-                    std::process::exit(ExitCode::General as i32);
+                    return Ok(ExitCode::General);
                 }
-                return Ok(());
+                return Ok(ExitCode::Success);
+            }
+            if command == "capabilities" {
+                let schema = rhizome::capabilities::from_clap("scion", &cli_command());
+                println!(
+                    "{}",
+                    rhizome::capabilities::format_capabilities(&schema, mode)?
+                );
+                return Ok(ExitCode::Success);
             }
             if let Some(script) = value
                 .get("__completion_script")
                 .and_then(serde_json::Value::as_str)
             {
                 print!("{script}");
-                return Ok(());
+                return Ok(ExitCode::Success);
             }
             match mode {
-                OutputMode::Json => println!("{}", Envelope::success(value).to_json()?),
-                OutputMode::Robot => println!("{}", serde_json::to_string(&value)?),
-                OutputMode::Toon => println!("{}", Envelope::success(value).serialize(mode)?),
+                OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
+                    println!("{}", Envelope::success(value).serialize(mode)?)
+                }
                 OutputMode::Table => {
                     println!("{}", human_output(command, &value));
                 }
             }
             if missing_evidence {
-                std::process::exit(ExitCode::General as i32);
+                return Ok(ExitCode::General);
             }
-            Ok(())
+            Ok(ExitCode::Success)
         }
         Err(e) => {
             let message = format!("{e:#}");
@@ -1420,13 +1419,19 @@ async fn run() -> Result<()> {
                     )
                 );
             }
-            std::process::exit(code as i32)
+            Ok(code)
         }
     }
 }
 #[tokio::main]
-async fn main() -> Result<()> {
-    run().await.context("scion command failed")
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(code) => std::process::ExitCode::from(code as u8),
+        Err(err) => {
+            eprintln!("{err:#}");
+            std::process::ExitCode::from(ExitCode::General as u8)
+        }
+    }
 }
 
 #[cfg(test)]
