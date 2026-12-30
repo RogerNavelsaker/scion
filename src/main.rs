@@ -66,6 +66,12 @@ enum Command {
     Init,
     Status,
     Doctor,
+    MergeDriver {
+        base: PathBuf,
+        ours: PathBuf,
+        theirs: PathBuf,
+        path: Option<PathBuf>,
+    },
     Capabilities,
     Completions {
         #[arg(value_enum)]
@@ -813,12 +819,60 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
                 INDEX_SCHEMA_VERSION,
             )
             .await?;
+            let repo_root = root.parent().unwrap_or(Path::new("."));
+            let todos_merge_attr = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo_root)
+                .args(["check-attr", "merge", "--", ".scion/todos.jsonl"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .and_then(|s| {
+                    s.lines()
+                        .next()
+                        .and_then(|l| l.split(": ").last())
+                        .map(|v| v.trim().to_string())
+                })
+                .unwrap_or_else(|| "unspecified".to_string());
+            let merge_driver = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo_root)
+                .args(["config", "--get", "merge.scion-jsonl.driver"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             Ok(serde_json::json!({
                 "store_root_exists": report.store_root_exists,
                 "lock_writable": report.lock_writable,
                 "index_fresh": report.index_fresh,
                 "schema_version": report.schema_version,
+                "todos_merge_attr": todos_merge_attr,
+                "merge_driver": merge_driver,
             }))
+        }
+        Command::MergeDriver {
+            base,
+            ours,
+            theirs,
+            path: _,
+        } => {
+            let base_str = fs::read_to_string(&base)?;
+            let ours_str = fs::read_to_string(&ours)?;
+            let theirs_str = fs::read_to_string(&theirs)?;
+            match rhizome::merge::merge_jsonl_3way(&base_str, &ours_str, &theirs_str) {
+                Ok(merged) => {
+                    rhizome::jsonl::atomic_write(&ours, merged.as_bytes())?;
+                    Ok(serde_json::Value::Null)
+                }
+                Err(err) => {
+                    eprintln!("scion merge-driver: {err}");
+                    Err(cli_error(ExitCode::Conflict, err.to_string()))
+                }
+            }
         }
         Command::Capabilities => Ok(serde_json::Value::Null),
         Command::Completions { shell } => {
@@ -829,10 +883,11 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
         }
         Command::Init => {
             ensure_layout()?;
-            let gi = store_dir()?
+            let root = store_dir()?
                 .parent()
                 .unwrap_or(Path::new("."))
-                .join(".gitignore");
+                .to_path_buf();
+            let gi = root.join(".gitignore");
             let current = fs::read_to_string(&gi).unwrap_or_default();
             let mut s = current.clone();
             for entry in [
@@ -852,6 +907,52 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             if s != current {
                 fs::write(gi, s)?;
             }
+
+            let ga = root.join(".gitattributes");
+            let current_ga = fs::read_to_string(&ga).unwrap_or_default();
+            let mut lines: Vec<String> = current_ga
+                .lines()
+                .filter(|line| {
+                    let trimmed = line.trim();
+                    !trimmed.starts_with(".scion/todos.jsonl ")
+                        && !trimmed.starts_with(".scion/handoffs.jsonl ")
+                })
+                .map(ToString::to_string)
+                .collect();
+            lines.push(".scion/todos.jsonl merge=scion-jsonl".to_string());
+            lines.push(".scion/handoffs.jsonl merge=union".to_string());
+            let new_ga = format!("{}\n", lines.join("\n"));
+            if new_ga != current_ga {
+                rhizome::jsonl::atomic_write(&ga, new_ga.as_bytes())?;
+            }
+
+            let in_git = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["rev-parse", "--git-dir"])
+                .output()
+                .is_ok_and(|out| out.status.success());
+            if in_git {
+                let _ = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .args([
+                        "config",
+                        "merge.scion-jsonl.name",
+                        "scion JSONL 3-way merge",
+                    ])
+                    .output();
+                let _ = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .args([
+                        "config",
+                        "merge.scion-jsonl.driver",
+                        "scion merge-driver %O %A %B %P",
+                    ])
+                    .output();
+            }
+
             Ok(serde_json::json!({"initialized":true,"path":ROOT}))
         }
         Command::New {
@@ -1444,6 +1545,8 @@ fn human_output(command: &str, value: &serde_json::Value) -> String {
                 "lock_writable",
                 "index_fresh",
                 "schema_version",
+                "todos_merge_attr",
+                "merge_driver",
             ]
             .iter()
             .map(|key| {
@@ -1607,6 +1710,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Init => "init",
         Command::Status => "status",
         Command::Doctor => "doctor",
+        Command::MergeDriver { .. } => "merge-driver",
         Command::Capabilities => "capabilities",
         Command::Completions { .. } => "completions",
         Command::New { .. } => "new",

@@ -769,3 +769,108 @@ fn pin_respects_owner_and_force() {
         &[Value::String("inv-1".into())]
     );
 }
+
+#[test]
+fn merge_driver_clean_and_conflict() {
+    let dir = project("merge-driver");
+    let base = dir.join("base.jsonl");
+    let ours = dir.join("ours.jsonl");
+    let theirs = dir.join("theirs.jsonl");
+
+    fs::write(&base, "{\"id\":\"1\",\"title\":\"a\"}\n").unwrap();
+    fs::write(
+        &ours,
+        "{\"id\":\"1\",\"title\":\"a\"}\n{\"id\":\"2\",\"title\":\"b\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        &theirs,
+        "{\"id\":\"1\",\"title\":\"a\"}\n{\"id\":\"3\",\"title\":\"c\"}\n",
+    )
+    .unwrap();
+
+    let clean = run(
+        &dir,
+        &[
+            "merge-driver",
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let merged = fs::read_to_string(&ours).unwrap();
+    assert!(merged.contains("\"id\":\"1\""));
+    assert!(merged.contains("\"id\":\"2\""));
+    assert!(merged.contains("\"id\":\"3\""));
+
+    fs::write(&ours, "{\"id\":\"1\",\"title\":\"ours\"}\n").unwrap();
+    fs::write(&theirs, "{\"id\":\"1\",\"title\":\"theirs\"}\n").unwrap();
+    let conflict = run(
+        &dir,
+        &[
+            "merge-driver",
+            base.to_str().unwrap(),
+            ours.to_str().unwrap(),
+            theirs.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(conflict.status.code(), Some(4));
+}
+
+#[test]
+fn init_writes_gitattributes_and_git_config() {
+    let dir = project("init-gitattributes");
+    let git_init = Command::new("git")
+        .arg("init")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+
+    fs::write(
+        dir.join(".gitattributes"),
+        ".scion/todos.jsonl merge=union\n",
+    )
+    .unwrap();
+    data(run(&dir, &["--format", "json", "init"]));
+
+    let ga = fs::read_to_string(dir.join(".gitattributes")).unwrap();
+    assert!(ga.contains(".scion/todos.jsonl merge=scion-jsonl"));
+    assert!(ga.contains(".scion/handoffs.jsonl merge=union"));
+    assert!(!ga.contains(".scion/todos.jsonl merge=union"));
+
+    let driver = Command::new("git")
+        .args(["config", "--get", "merge.scion-jsonl.driver"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(driver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&driver.stdout).trim(),
+        "scion merge-driver %O %A %B %P"
+    );
+}
+
+#[test]
+fn doctor_reports_merge_strategy_status() {
+    let dir = project("doctor-merge-strategy");
+    let git_init = Command::new("git")
+        .arg("init")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+
+    data(run(&dir, &["--format", "json", "init"]));
+    let doc = data(run(&dir, &["--format", "json", "doctor"]));
+    assert_eq!(doc["data"]["todos_merge_attr"], "scion-jsonl");
+    assert_eq!(
+        doc["data"]["merge_driver"],
+        "scion merge-driver %O %A %B %P"
+    );
+}
