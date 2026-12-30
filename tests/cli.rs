@@ -250,6 +250,44 @@ fn concurrent_updates_preserve_all_entries_and_history() {
 }
 
 #[test]
+fn concurrent_todo_writes_preserve_all_items() {
+    let dir = project("concurrent-todos");
+    let mut children = Vec::new();
+    for i in 0..12 {
+        children.push(
+            Command::new(env!("CARGO_BIN_EXE_scion"))
+                .current_dir(&dir)
+                .args(["--format", "json", "todo", "add", &format!("item-{i}")])
+                .spawn()
+                .unwrap(),
+        );
+    }
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    let listed = data(run(&dir, &["--format", "json", "todo", "list"]));
+    assert_eq!(listed["data"].as_array().unwrap().len(), 12);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn status_reports_initialized_handoffs_and_todos() {
+    let dir = project("status");
+    let res = data(run(&dir, &["--format", "json", "status"]));
+    assert_eq!(res["data"]["initialized"], false);
+    assert_eq!(res["data"]["handoffs"], 0);
+    assert_eq!(res["data"]["todos"], 0);
+
+    data(run(&dir, &["--format", "json", "new", "t1", "--goal", "g"]));
+    data(run(&dir, &["--format", "json", "todo", "add", "item-1"]));
+    let res = data(run(&dir, &["--format", "json", "status"]));
+    assert_eq!(res["data"]["initialized"], true);
+    assert_eq!(res["data"]["handoffs"], 1);
+    assert_eq!(res["data"]["todos"], 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn lease_terminal_status_and_output_flags() {
     let dir = project("lease");
     data(run(&dir, &["--format", "json", "new", "t", "--goal", "g"]));
