@@ -2123,7 +2123,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rhizome"
 version = "0.1.0"
-source = "git+https://github.com/RogerNavelsaker/rhizome.git?rev=d0acd6e069778c6c8b4d42deccc26ae1eb959f80#d0acd6e069778c6c8b4d42deccc26ae1eb959f80"
+source = "git+https://github.com/RogerNavelsaker/rhizome.git?rev=f2536d2e62492d49e7437c125c26c382473ce7ef#f2536d2e62492d49e7437c125c26c382473ce7ef"
 dependencies = [
  "blake3",
  "clap",
