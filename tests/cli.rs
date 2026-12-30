@@ -572,3 +572,67 @@ fn git_clipboard_intents_and_evidence() {
             .is_empty()
     );
 }
+
+#[test]
+fn todo_lifecycle_filtering_and_formats() {
+    let dir = project("todo");
+    assert!(run(&dir, &["init"]).status.success());
+
+    let added1 = data(run(&dir, &["--format", "json", "todo", "add", "Write tests"]));
+    assert_eq!(added1["data"]["id"], "t-1");
+    assert_eq!(added1["data"]["status"], "open");
+    assert!(added1["data"]["task_id"].is_null());
+
+    let added2 = data(run(
+        &dir,
+        &[
+            "--format",
+            "json",
+            "todo",
+            "add",
+            "Fix bug",
+            "--task",
+            "handoff-1",
+        ],
+    ));
+    assert_eq!(added2["data"]["id"], "t-2");
+    assert_eq!(added2["data"]["task_id"], "handoff-1");
+
+    let list_open = data(run(&dir, &["--format", "json", "todo", "list"]));
+    assert_eq!(list_open["data"].as_array().unwrap().len(), 2);
+
+    let list_task = data(run(
+        &dir,
+        &["--format", "json", "todo", "list", "--task", "handoff-1"],
+    ));
+    let task_items = list_task["data"].as_array().unwrap();
+    assert_eq!(task_items.len(), 1);
+    assert_eq!(task_items[0]["id"], "t-2");
+
+    let done = data(run(&dir, &["--format", "json", "todo", "done", "t-1"]));
+    assert_eq!(done["data"]["status"], "done");
+
+    let list_open_after_done = data(run(&dir, &["--format", "json", "todo", "list"]));
+    assert_eq!(list_open_after_done["data"].as_array().unwrap().len(), 1);
+
+    let list_all = data(run(&dir, &["--format", "json", "todo", "list", "--all"]));
+    assert_eq!(list_all["data"].as_array().unwrap().len(), 2);
+
+    let reopened = data(run(&dir, &["--format", "json", "todo", "reopen", "t-1"]));
+    assert_eq!(reopened["data"]["status"], "open");
+
+    let dropped = data(run(&dir, &["--format", "json", "todo", "drop", "t-2"]));
+    assert_eq!(dropped["data"]["status"], "dropped");
+
+    let table_out = run(&dir, &["--format", "table", "todo", "list"]);
+    assert!(table_out.status.success());
+    let table_str = String::from_utf8_lossy(&table_out.stdout);
+    assert!(table_str.contains("t-1"));
+    assert!(table_str.contains("Write tests"));
+
+    let toon_out = run(&dir, &["--format", "toon", "todo", "list"]);
+    assert!(toon_out.status.success());
+    let toon_str = String::from_utf8_lossy(&toon_out.stdout);
+    assert!(toon_str.contains("ok: true"));
+    assert!(toon_str.contains("t-1"));
+}
