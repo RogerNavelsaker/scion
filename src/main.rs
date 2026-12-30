@@ -20,6 +20,7 @@ use turso::Database;
 
 const ROOT: &str = ".scion";
 const LOG: &str = "handoffs.jsonl";
+const TODOS_LOG: &str = "todos.jsonl";
 const DB: &str = "index.db";
 const INDEX_SCHEMA_VERSION: u32 = 1;
 const LEASE_MINUTES: i64 = 30;
@@ -169,6 +170,33 @@ enum Command {
         #[arg(long)]
         evidence: String,
     },
+    Todo {
+        #[command(subcommand)]
+        action: TodoAction,
+    },
+}
+#[derive(Subcommand)]
+enum TodoAction {
+    Add {
+        text: String,
+        #[arg(long)]
+        task: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    Done {
+        id: String,
+    },
+    Reopen {
+        id: String,
+    },
+    Drop {
+        id: String,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -178,6 +206,24 @@ enum Status {
     Failed,
     Cancelled,
     Superseded,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum TodoStatus {
+    #[default]
+    Open,
+    Done,
+    Dropped,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+struct TodoItem {
+    id: String,
+    text: String,
+    status: TodoStatus,
+    task_id: Option<String>,
+    created_at: String,
+    updated_at: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -386,6 +432,71 @@ fn append_locked(h: &Handoff) -> Result<()> {
     f.write_all(b"\n")?;
     f.sync_all()?;
     Ok(())
+}
+fn read_todos_locked(lock_held: bool) -> Result<Vec<TodoItem>> {
+    let path = store_path(TODOS_LOG)?;
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let _guard = if !lock_held {
+        Some(FileLock::acquire(
+            store_path(".lock")?,
+            LockMode::Shared,
+            StdDuration::from_secs(5),
+        )?)
+    } else {
+        None
+    };
+    let content = fs::read_to_string(&path)?;
+    let mut items = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        items.push(serde_json::from_str::<TodoItem>(trimmed)?);
+    }
+    Ok(items)
+}
+fn write_todos_locked(items: &[TodoItem]) -> Result<()> {
+    let path = store_path(TODOS_LOG)?;
+    let mut out = String::new();
+    for item in items {
+        out.push_str(&serde_json::to_string(item)?);
+        out.push('\n');
+    }
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)?;
+    f.write_all(out.as_bytes())?;
+    f.sync_all()?;
+    Ok(())
+}
+fn next_todo_id(items: &[TodoItem]) -> String {
+    let max_num = items
+        .iter()
+        .filter_map(|item| item.id.strip_prefix("t-")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("t-{}", max_num + 1)
+}
+fn transition_todo(id: &str, new_status: TodoStatus) -> Result<TodoItem> {
+    let _lock = exclusive_lock()?;
+    let mut items = read_todos_locked(true)?;
+    let ts = stamp(now());
+    let updated = {
+        let item = items
+            .iter_mut()
+            .find(|item| item.id == id)
+            .ok_or_else(|| cli_error(ExitCode::NotFound, format!("todo not found: {id}")))?;
+        item.status = new_status;
+        item.updated_at = ts;
+        item.clone()
+    };
+    write_todos_locked(&items)?;
+    Ok(updated)
 }
 async fn rebuild() -> Result<Database> {
     ensure_layout()?;
@@ -1102,6 +1213,45 @@ async fn execute(command: Command) -> Result<serde_json::Value> {
             append_locked(&h)?;
             Ok(serde_json::to_value(h)?)
         }
+        Command::Todo { action } => match action {
+            TodoAction::Add { text, task } => {
+                let text = text.trim().to_owned();
+                if text.is_empty() {
+                    return Err(cli_error(ExitCode::Usage, "todo text cannot be empty"));
+                }
+                let _lock = exclusive_lock()?;
+                let mut items = read_todos_locked(true)?;
+                let ts = stamp(now());
+                let item = TodoItem {
+                    id: next_todo_id(&items),
+                    text,
+                    status: TodoStatus::Open,
+                    task_id: task,
+                    created_at: ts.clone(),
+                    updated_at: ts,
+                };
+                items.push(item.clone());
+                write_todos_locked(&items)?;
+                Ok(serde_json::to_value(item)?)
+            }
+            TodoAction::List { task, all } => {
+                let items = read_todos_locked(false)?;
+                let filtered: Vec<TodoItem> = items
+                    .into_iter()
+                    .filter(|item| {
+                        let task_ok = task
+                            .as_deref()
+                            .is_none_or(|t| item.task_id.as_deref() == Some(t));
+                        let status_ok = all || item.status == TodoStatus::Open;
+                        task_ok && status_ok
+                    })
+                    .collect();
+                Ok(serde_json::to_value(filtered)?)
+            }
+            TodoAction::Done { id } => Ok(serde_json::to_value(transition_todo(&id, TodoStatus::Done)?)?),
+            TodoAction::Reopen { id } => Ok(serde_json::to_value(transition_todo(&id, TodoStatus::Open)?)?),
+            TodoAction::Drop { id } => Ok(serde_json::to_value(transition_todo(&id, TodoStatus::Dropped)?)?),
+        },
     }
 }
 fn human_output(command: &str, value: &serde_json::Value) -> String {
@@ -1290,6 +1440,33 @@ fn human_output(command: &str, value: &serde_json::Value) -> String {
             render(&h)
         }
         "intent" | "verify-evidence" => serde_json::to_string_pretty(value).unwrap_or_default(),
+        "todo-list" => {
+            let rows = value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| {
+                    vec![
+                        string(item, "id"),
+                        string(item, "status"),
+                        string(item, "task_id"),
+                        string(item, "text"),
+                        string(item, "updated_at"),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            format!(
+                "{}\n{}",
+                style.heading("Todos"),
+                ui::table(&["ID", "Status", "Task", "Text", "Updated"], &rows)
+            )
+        }
+        "todo-add" | "todo-done" | "todo-reopen" | "todo-drop" => {
+            let id = string(value, "id");
+            let status = string(value, "status");
+            let text = string(value, "text");
+            format!("{} {} [{}] {}", style.ok("Todo"), id, status, text)
+        }
         _ => String::new(),
     }
 }
@@ -1312,6 +1489,13 @@ fn command_name(command: &Command) -> &'static str {
         Command::Intent { .. } => "intent",
         Command::Outcome { .. } => "outcome",
         Command::VerifyEvidence { .. } => "verify-evidence",
+        Command::Todo { action } => match action {
+            TodoAction::Add { .. } => "todo-add",
+            TodoAction::List { .. } => "todo-list",
+            TodoAction::Done { .. } => "todo-done",
+            TodoAction::Reopen { .. } => "todo-reopen",
+            TodoAction::Drop { .. } => "todo-drop",
+        },
     }
 }
 fn cli_command() -> clap::Command {
@@ -1511,5 +1695,27 @@ mod tests {
         assert!(output.contains("data:"));
         assert!(output.contains("status: \"ok\""));
         assert!(!output.starts_with('{'));
+    }
+
+    #[test]
+    fn todo_id_generation_and_serde_defaults() {
+        assert_eq!(next_todo_id(&[]), "t-1");
+        let items = vec![
+            TodoItem {
+                id: "t-1".into(),
+                text: "first".into(),
+                ..Default::default()
+            },
+            TodoItem {
+                id: "t-3".into(),
+                text: "third".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(next_todo_id(&items), "t-4");
+
+        let parsed: TodoItem = serde_json::from_str(r#"{"id":"t-2","text":"minimal"}"#).unwrap();
+        assert_eq!(parsed.status, TodoStatus::Open);
+        assert_eq!(parsed.task_id, None);
     }
 }
