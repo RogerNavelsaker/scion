@@ -1,0 +1,13 @@
+# Scion Phase 1: shared stats and store lock migration
+
+Implement scion participation in suite Phase 1 #5 and global store lock migration contract, then package verified source in the independent nixpkg-scion lane.
+
+## Ownership and sources
+This spec and suite-phase1-rollout share local owner suite-phase1-local-plan-d4f9c2. Local implementation seeds: suite-phase1-local-plan-8fa112 (shared stats), suite-phase1-local-plan-80216b (six lock matches), suite-phase1-local-plan-096c82 (nixpkg-scion). Pinned global context: [Home PR #27](https://github.com/RogerNavelsaker/home/pull/27), exact planning commit e7e96af220b406279a1c0c968d5a28e836cbb476; [global suite spec](https://github.com/RogerNavelsaker/home/blob/e7e96af220b406279a1c0c968d5a28e836cbb476/docs/plans/suite-phase1-spec.md); [Espalier specs](https://github.com/RogerNavelsaker/home/blob/e7e96af220b406279a1c0c968d5a28e836cbb476/.espalier/specs.jsonl); [Espalier plans](https://github.com/RogerNavelsaker/home/blob/e7e96af220b406279a1c0c968d5a28e836cbb476/.espalier/plans.jsonl); [coordinator Seeds](https://github.com/RogerNavelsaker/home/blob/e7e96af220b406279a1c0c968d5a28e836cbb476/.seeds/issues.jsonl). Coordinator refs: epic main-96eb41, consumer main-2b7200, shared pin main-55b710, packaging main-f33057.
+
+## Acceptance
+Shared stats wiring: scion exposes the global --stats option across successful/error/Clap parse output; JSON and TOON byte counts match compact serialized Envelope UTF-8 bytes without trailing newline; --quiet --stats leaves stdout empty and prints stats to stderr. This is shared output behavior, distinct from Seeds-only robot triage.
+
+Lock behavior: audit all six original src/main.rs FileLock::acquire occurrences, five production and one cfg(test), and migrate production locks to acquire_nofollow with canonical .scion root and 5 second timeout. Verify representative normal CLI paths: scion new/update/show and scion list (index rebuild), and scion todo add/list/done. Preserve append-only handoff JSONL, disposable index rebuild, Shared readers, Exclusive writers, and lock-free records_locked(true)/read_todos_locked(true) under existing guards. For normal contention, hold .scion/.lock exclusively and require scion show <task> --robot to fail as Conflict exit 4 after the configured timeout. For static symlink protections, run show in a disposable repo with either .scion symlinked or .scion/.lock symlinked and require Conflict exit 4 without mutating store data.
+
+Packaging: nixpkg-scion is independent downstream work that begins after verified source and shared pin; restore doCheck and record Scion source SHA, merged Rhizome SHA, package revision, cargoHash/outputHashes/lock changes and Nix command/result.
