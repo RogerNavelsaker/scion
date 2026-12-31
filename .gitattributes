@@ -1,0 +1,4 @@
+.seeds/issues.jsonl merge=seeds-jsonl
+.espalier/specs.jsonl merge=espalier-jsonl
+.espalier/plans.jsonl merge=espalier-jsonl
+.espalier/receipts.jsonl merge=espalier-jsonl
